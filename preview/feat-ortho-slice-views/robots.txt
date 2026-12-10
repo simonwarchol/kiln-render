@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://simonwarchol.github.io/kiln-render/preview/feat-ortho-slice-views/sitemap.xml
