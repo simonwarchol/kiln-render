@@ -11,6 +11,7 @@ import {
 } from "../core/camera.js";
 import type { DatasetConfig } from "../core/config.js";
 import { clipToWorld, LOGICAL_BRICK_SIZE } from "../core/config.js";
+import type { SliceStreamView } from "../core/slice-geometry.js";
 import type { VolumeResources } from "../core/volume-resources.js";
 import type {
   BrickLoadResult,
@@ -29,6 +30,25 @@ import { BrickCache } from "./brick-cache.js";
 const RESET_COALESCE_MS = 250;
 /** Bricks re-uploaded per task when a hidden channel is shown again. */
 const BACKFILL_BATCH = 8;
+/** Frames after a slice panel moves before the desired set follows it. */
+const SLICE_UPDATE_FRAMES = 3;
+
+function sameSliceViews(
+  a: readonly SliceStreamView[],
+  b: readonly SliceStreamView[],
+): boolean {
+  if (a.length !== b.length) return false;
+  return a.every((v, i) => {
+    const w = b[i]!;
+    return (
+      v.axis === w.axis &&
+      v.depth === w.depth &&
+      v.pixelsPerUnit === w.pixelsPerUnit &&
+      v.min.every((x, k) => x === w.min[k]) &&
+      v.max.every((x, k) => x === w.max[k])
+    );
+  });
+}
 
 export interface BrickRequest {
   lod: number;
@@ -298,6 +318,12 @@ export class StreamingManager {
   public clipBox: { min: ArrayLike<number>; max: ArrayLike<number> } | null =
     null;
 
+  /** Slice panels' planes (see `setSliceViews`), streamed with the 3D view. */
+  private sliceViews: SliceStreamView[] = [];
+  /** Bumped when the slice views change; the desired set was computed for `computedSliceVersion`. */
+  private sliceVersion = 0;
+  private computedSliceVersion = 0;
+
   /** Per-channel fetch mask. Hidden channels are not requested on LOD changes. */
   private channelEnabled: boolean[];
 
@@ -339,8 +365,8 @@ export class StreamingManager {
    * are unchanged nothing can change the desired set, so an idle viewer skips
    * the octree walk (NaN: not settled).
    */
-  private readonly view = new Float64Array(12);
-  private readonly settledView = new Float64Array(12).fill(Number.NaN);
+  private readonly view = new Float64Array(13);
+  private readonly settledView = new Float64Array(13).fill(Number.NaN);
 
   // Constant for the dataset — cached to avoid Math.max(...levels.map()) per call
   private readonly maxLod: number;
@@ -1181,6 +1207,11 @@ export class StreamingManager {
       this.frameCount - this.lastUpdateFrame >= this.updateInterval;
     const cameraJustStopped =
       this.cameraStillFrames === this.cameraStillThreshold;
+    // A slice panel moved (scrolling through slices, panning): follow it
+    // sooner than the interval.
+    const slicesDue =
+      this.sliceVersion !== this.computedSliceVersion &&
+      this.frameCount - this.lastUpdateFrame >= SLICE_UPDATE_FRAMES;
 
     // Don't start streaming finer LODs until base LOD is fully loaded.
     // loadBaseLod runs independently; fine bricks requested before it finishes
@@ -1191,7 +1222,7 @@ export class StreamingManager {
     }
 
     if (
-      (regularUpdate || cameraJustStopped) &&
+      (regularUpdate || cameraJustStopped || slicesDue) &&
       !this.isSettled(camera, canvas)
     ) {
       this.forceUpdate(camera, canvas);
@@ -1217,6 +1248,7 @@ export class StreamingManager {
       v[6 + a] = this.clipBox ? Number(this.clipBox.min[a]) : 0;
       v[9 + a] = this.clipBox ? Number(this.clipBox.max[a]) : 1;
     }
+    v[12] = this.sliceVersion;
     for (let i = 0; i < v.length; i++) {
       if (v[i] !== this.settledView[i]) return false;
     }
@@ -1235,6 +1267,21 @@ export class StreamingManager {
     } else {
       this.settledView.fill(Number.NaN);
     }
+  }
+
+  /**
+   * The slice panels' views (see `SliceView`), set every frame: the bricks
+   * their planes cross on screen stream with the 3D view's, at the detail
+   * each panel shows. A change is followed within a few frames.
+   */
+  setSliceViews(views: readonly SliceStreamView[]): void {
+    if (sameSliceViews(this.sliceViews, views)) return;
+    this.sliceViews = views.map((v) => ({
+      ...v,
+      min: [...v.min],
+      max: [...v.max],
+    }));
+    this.sliceVersion++;
   }
 
   /**
@@ -1513,6 +1560,9 @@ export class StreamingManager {
       }
     }
 
+    this.addSliceBricks(desiredBricks);
+    this.computedSliceVersion = this.sliceVersion;
+
     this.addCoarseFallbacks(desiredBricks);
 
     // A forced level stays that level: over capacity, the farthest go.
@@ -1582,6 +1632,97 @@ export class StreamingManager {
       .slice(0, this.maxDesiredBricks);
     this.desiredCount = residentBricks.length;
     this.loadedCount = loadedCount;
+  }
+
+  /**
+   * Add the bricks the slice panels' planes cross on screen, split by
+   * screen-space error in the plane (a voxel's in-plane size in the panel's
+   * CSS pixels; the clip box doesn't apply). A brick the 3D view wants too
+   * keeps the more urgent priority. Slice priorities are in-plane distances
+   * from the panel's centre (0 for bricks under it), so a panel's view loads
+   * ahead of the 3D view's (camera distances).
+   */
+  private addSliceBricks(bricks: BrickRequest[]): void {
+    if (this.sliceViews.length === 0) return;
+    const root = this.levelsByLod[this.maxLod];
+    if (!root) return;
+    const byKey = new Map<string, BrickRequest>();
+    for (const b of bricks) byKey.set(b.key, b);
+
+    for (const view of this.sliceViews) {
+      const n = view.axis;
+      const centre = [0, 1, 2].map((a) =>
+        a === n
+          ? view.depth
+          : ((view.min[a] as number) + (view.max[a] as number)) / 2,
+      );
+      const visit = (bx: number, by: number, bz: number, lod: number) => {
+        const level = this.levelsByLod[lod];
+        if (!level) return;
+        const [gx, gy, gz] = level.brickGrid;
+        if (bx >= gx || by >= gy || bz >= gz) return;
+        const aabb = this.getBrickAABB(bx, by, bz, lod);
+        if (view.depth < aabb.min[n] || view.depth > aabb.max[n]) return;
+        let d2 = 0;
+        for (let a = 0; a < 3; a++) {
+          if (a === n) continue;
+          const lo = aabb.min[a] as number;
+          const hi = aabb.max[a] as number;
+          if (hi <= (view.min[a] as number) || lo >= (view.max[a] as number))
+            return;
+          const c = centre[a] as number;
+          const d = c - Math.min(hi, Math.max(lo, c));
+          d2 += d * d;
+        }
+
+        const error = this.inPlaneVoxelSize(lod, n) * view.pixelsPerUnit;
+        let split: boolean;
+        if (this.forcedLod !== null) {
+          split = lod > this.forcedLod;
+        } else if (error > this.maxPixelError) {
+          split = lod > 0;
+        } else if (lod > 0 && error > this.maxPixelError * 0.7) {
+          split = this.hasResidentChildren(bx, by, bz, lod);
+        } else {
+          split = false;
+        }
+        if (split && this.levelsByLod[lod - 1]) {
+          for (let dz = 0; dz < 2; dz++)
+            for (let dy = 0; dy < 2; dy++)
+              for (let dx = 0; dx < 2; dx++)
+                visit(bx * 2 + dx, by * 2 + dy, bz * 2 + dz, lod - 1);
+          return;
+        }
+
+        const key = `lod${lod}:${bz}/${by}/${bx}`;
+        if (this.emptyBricks.has(key)) return;
+        const priority = Math.sqrt(d2);
+        const known = byKey.get(key);
+        if (known) {
+          known.distance = Math.min(known.distance, priority);
+        } else {
+          const brick = { lod, bx, by, bz, distance: priority, key };
+          bricks.push(brick);
+          byKey.set(key, brick);
+        }
+      };
+
+      const [gx, gy, gz] = root.brickGrid;
+      for (let bz = 0; bz < gz; bz++)
+        for (let by = 0; by < gy; by++)
+          for (let bx = 0; bx < gx; bx++) visit(bx, by, bz, this.maxLod);
+    }
+  }
+
+  /** World size of a level-`lod` voxel across a slice plane (its coarser in-plane axis). */
+  private inPlaneVoxelSize(lod: number, normal: number): number {
+    const size = this.config.normalizedSize;
+    const dims = this.metadata.dimensions;
+    let s = 0;
+    for (let a = 0; a < 3; a++) {
+      if (a !== normal) s = Math.max(s, size[a]! / dims[a]!);
+    }
+    return s * (1 << lod);
   }
 
   /**

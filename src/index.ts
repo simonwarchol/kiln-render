@@ -4,6 +4,12 @@
 export type { OrbitState, UpAxis } from "./core/camera.js";
 // Render state enums/types (needed to construct ViewerOptions)
 export type { VolumeRenderMode } from "./core/renderer.js";
+// Slice panels (orthogonal 2D views)
+export type { SlicePlane } from "./core/slice-geometry.js";
+export {
+  SLICE_AXIS_COLORS,
+  SLICE_PLANE_AXES,
+} from "./core/slice-geometry.js";
 export type { OpacityPoint, TFPreset } from "./core/transfer-function.js";
 // Data provider interface (implement this to support custom formats)
 export type {
@@ -52,6 +58,7 @@ export {
   probeLocalZarr,
   probeRemoteZarr,
 } from "./data/zarr-validator.js";
+export { SliceView } from "./slice-view.js";
 // Gaussian splats
 export type { GaussianCloud } from "./splat/cloud.js";
 export {

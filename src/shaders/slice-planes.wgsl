@@ -63,41 +63,6 @@ fn vs(
 
 @fragment
 fn fs(@location(0) voxelPos: vec3f) -> @location(0) vec4f {
-    let brickIndex = floor(voxelPos / LOGICAL_BRICK_SIZE);
-    let indirection = lookupIndirection(brickIndex);
-    if (indirection.w == 0u || indirection.w == 255u) { return vec4f(0.0); }
-    let lodScale = getLodScale(indirection);
-
-    if (uniforms.numChannels > 1u) {
-        // Multi-channel opacity-weighted average (VTK.js ImageMapper approach):
-        // each channel contributes color weighted by its windowed intensity,
-        // normalized by total weight so relative proportions are preserved
-        // without being too dim (additive) or too sensitive (maxDensity norm).
-        var weightedColor = vec3f(0.0);
-        var totalWeight: f32 = 0.0;
-        // Normalise raw float samples to [0,1] before per-channel windowing
-        // (identity for uint data where floatMin=0 / floatMax=1)
-        let floatInvRange = 1.0 / max(uniforms.floatMax - uniforms.floatMin, 0.0001);
-        for (var ch = 0u; ch < uniforms.numChannels; ch++) {
-            let rawSample = sampleAtlasCh(ch, voxelPos, indirection, lodScale);
-            let raw = clamp((rawSample - uniforms.floatMin) * floatInvRange, 0.0, 1.0);
-            let wc = chWindowCenter(ch);
-            let ww = max(chWindowWidth(ch), 0.0001);
-            let intensity = clamp((raw - (wc - ww * 0.5)) / ww, 0.0, 1.0);
-            let chColor = uniforms.channelColors[ch];
-            let weight = intensity * chColor.a;
-            weightedColor += chColor.rgb * weight;
-            totalWeight += weight;
-        }
-        if (totalWeight > 0.001) {
-            weightedColor /= totalWeight;
-        }
-        return vec4f(weightedColor, step(0.001, totalWeight));
-    } else {
-        // Single channel: TF-based with windowing and float normalisation
-        let rawDensity = sampleAtlas(voxelPos, indirection, lodScale);
-        let density = clamp((rawDensity - uniforms.floatMin) / max(uniforms.floatMax - uniforms.floatMin, 0.0001), 0.0, 1.0);
-        let windowed = applyWindow(density, uniforms.windowCenter, uniforms.windowWidth);
-        return textureSampleLevel(tfTexture, tfSampler, vec2f(windowed, 0.5), 0.0);
-    }
+    // The same image as the 2D slice panels, opaque over the background.
+    return vec4f(sliceOverBackground(sampleSliceColor(voxelPos), uniforms.background), 1.0);
 }

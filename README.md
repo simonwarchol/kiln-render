@@ -74,6 +74,7 @@ See [Gaussian splats](docs/rendering/splats.md) for how the fit and training wor
 - **Multichannel rendering** — up to 6 channels with per-channel colour, windowing, and visibility controls ([details](docs/rendering/multichannel.md))
 - **OME-Zarr & Kiln binary** — stream from S3, CDN, or load local files (OME-Zarr v0.4/v0.5, uint8/uint16/float32)
 - **Compute shader raymarching** — brick-aware DVR (with density scale), MIP, isosurface, and slice plane rendering
+- **Orthogonal slice views** — Neuroglancer-style XY / XZ / YZ panels beside the 3D view, sharing its GPU atlas and streaming, with a linked cursor ([details](docs/guide/quick-start.md#orthogonal-slice-views))
 
 ## Developing from source
 

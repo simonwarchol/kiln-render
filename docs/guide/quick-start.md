@@ -60,6 +60,8 @@ const viewer = await KilnViewer.create(canvas, await openDataset(url), {
   showSliceX: true,     // show/hide the X slice plane
   showSliceY: true,     // show/hide the Y slice plane
   showSliceZ: true,     // show/hide the Z slice plane
+  showSliceOutlines: false, // outline the three slice planes in any mode
+  sliceZoom: null,      // slice panel zoom (CSS px per world unit); null = fit
   showWireframe: false, // bounding box wireframe overlay
   showAxis: false,      // world-space axis overlay
 });
@@ -93,9 +95,29 @@ const state = viewer.getState();
 //   mode, windowCenter, windowWidth, isoValue,
 //   tfPreset, tfPoints, upAxis, cam, clipMin, clipMax,
 //   sliceX, sliceY, sliceZ, showSliceX, showSliceY, showSliceZ,
-//   showWireframe, showAxis
+//   sliceZoom, showSliceOutlines, showWireframe, showAxis
 // }
 ```
+
+## Orthogonal slice views
+
+`addSliceView(canvas, plane)` shows a 2D cross-section (`"xy"`, `"xz"` or `"yz"`) in another canvas, Neuroglancer-style, next to the 3D view. Panels draw with the viewer's GPU device and brick atlas (no second copy of the volume), and streaming also loads the bricks each panel's plane crosses, at the detail the panel shows them.
+
+```typescript
+const xy = viewer.addSliceView(xyCanvas, "xy");
+const yz = viewer.addSliceView(yzCanvas, "yz");
+const xz = viewer.addSliceView(xzCanvas, "xz");
+viewer.renderer.showSliceOutlines = true; // planes outlined in the 3D view
+
+viewer.slicePosition = [0.5, 0.5, 0.25]; // the shared cursor, 0–1 per axis
+viewer.sliceZoom = null;                  // fit the volume (default)
+viewer.onSlicePositionChange = (p) => console.log("cursor", p);
+
+xy.pointAt(event.clientX, event.clientY); // 0–1 point under the pointer, or null
+xy.dispose();                             // remove one panel
+```
+
+All panels share one cursor (`slicePosition`, the same as `sliceX/Y/Z` and the 3D slice planes) and one zoom, and are centred on the cursor, with crosshair lines marking the other two planes (x red, y green, z blue — `SLICE_AXIS_COLORS`). Laid out as `[XY YZ / XZ 3D]`, the crosshairs line up across panels. In a panel: drag to pan, wheel to step one voxel through the slices (shift: ten), ctrl/⌘ + wheel or pinch to zoom, double-click to move the cursor. The demo shows them with `?layout=ortho` or the grid button in the top bar.
 
 ## Frame hook
 
@@ -108,7 +130,7 @@ Called at the start of every RAF tick. Use it to drive FPS counters or frame-rat
 ## Cleanup
 
 ```typescript
-viewer.dispose(); // cancels RAF loop, disconnects ResizeObserver, terminates workers
+viewer.dispose(); // cancels RAF loop, disconnects ResizeObserver, terminates workers, removes slice panels
 ```
 
 Next: [loading data](/guide/loading-data) from remote URLs, local files, and multichannel stores.

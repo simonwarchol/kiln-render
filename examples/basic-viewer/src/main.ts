@@ -40,6 +40,7 @@ import { mountTopBar } from "../../shared/top-bar.js";
 import { createChannelPicker } from "./ui/channel-picker.js";
 import type { ChannelState } from "./ui/multichannel-ui.js";
 import { MultichannelUI } from "./ui/multichannel-ui.js";
+import { mountOrthoButton, OrthoLayout } from "./ui/ortho-layout.js";
 import { SplatPanel } from "./ui/splat-panel.js";
 import { VolumeUI } from "./ui/volume-ui.js";
 import "../../shared/viewer-shell.css";
@@ -97,6 +98,8 @@ function parseURLParams(): {
   /** Imaris source channels to load (`?ch=0,3,5`) */
   imsChannels?: number[];
   multiSlice?: MultiSliceParams;
+  /** `ortho`: XY, YZ and XZ slice panels beside the 3D view */
+  layout?: string;
 } {
   const params = new URLSearchParams(window.location.search);
   let cam:
@@ -227,6 +230,7 @@ function parseURLParams(): {
     axis: params.get("axis") === "1" ? true : undefined,
     channels,
     multiSlice,
+    layout: params.get("layout") ?? undefined,
     imsChannels: params
       .get("ch")
       ?.split(",")
@@ -360,6 +364,12 @@ async function main() {
     void import("../../shared/bench.js").then((b) => b.maybeRunBench(viewer));
   }
 
+  // Orthogonal slice panels: ?layout=ortho, or the top-bar button.
+  const orthoButton = IS_EMBED ? null : mountOrthoButton(() => ortho.toggle());
+  const ortho = new OrthoLayout(viewer, canvas, (active) =>
+    orthoButton?.setAttribute("aria-pressed", String(active)),
+  );
+
   // ── UI (skipped in embed mode — rendering + camera interaction only) ───────
 
   if (!IS_EMBED) {
@@ -372,6 +382,7 @@ async function main() {
         urlParams.multiSlice,
       );
       viewer.onBeforeFrame = () => ui.recordFrame();
+      viewer.onSlicePositionChange = () => ui.syncSlicePositions();
       viewer.onChannelWindowsChanged = () => ui.refreshChannelWindows();
       if (imsProvider && imsProvider.allChannels.length > 1) {
         ui.addChannelHeader(
@@ -415,12 +426,14 @@ async function main() {
             "slice",
             `${sliceState.x},${sliceState.y},${sliceState.z},${sliceState.showX ? 1 : 0},${sliceState.showY ? 1 : 0},${sliceState.showZ ? 1 : 0}`,
           );
+          if (ortho.active) p.set("layout", "ortho");
           return `${window.location.origin}${window.location.pathname}?${p.toString()}`;
         },
       });
     } else {
       const ui = new VolumeUI(viewer);
       viewer.onBeforeFrame = () => ui.recordFrame();
+      viewer.onSlicePositionChange = () => ui.syncSlicePositions();
       ui.syncFromState();
 
       setupShareButton({
@@ -469,7 +482,7 @@ async function main() {
           if (state.showWireframe) p.set("wireframe", "1");
           if (state.showAxis) p.set("axis", "1");
 
-          if (state.mode === "slice") {
+          if (state.mode === "slice" || ortho.active) {
             p.set(
               "slices",
               `${state.sliceX.toFixed(2)},${state.sliceY.toFixed(2)},${state.sliceZ.toFixed(2)}`,
@@ -481,6 +494,7 @@ async function main() {
             if (visMask !== 7) p.set("sliceVis", String(visMask));
           }
 
+          if (ortho.active) p.set("layout", "ortho");
           return `${window.location.origin}${window.location.pathname}?${p.toString()}`;
         },
       });
@@ -488,6 +502,8 @@ async function main() {
   }
 
   if (!IS_EMBED) new SplatPanel(viewer, viewer.metadata.name);
+
+  if (urlParams.layout === "ortho") ortho.enable();
 
   // ── Cleanup ────────────────────────────────────────────────────────────────
 

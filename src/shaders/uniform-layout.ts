@@ -123,4 +123,38 @@ export const SLICE_UNIFORMS = defineUniformStruct([
   { name: "channelColors", type: "array<vec4f, 6>" },
   { name: "channelWindowCenter", type: "array<vec4f, 2>" },
   { name: "channelWindowWidth", type: "array<vec4f, 2>" },
+  // Planes are drawn opaque over it (as the 2D slice panels)
+  { name: "background", type: "vec4f" },
+]);
+
+// ---------------------------------------------------------------------------
+// 2D slice panel uniforms (SliceView)
+// ---------------------------------------------------------------------------
+export const SLICE_VIEW_UNIFORMS = defineUniformStruct([
+  // World point at the panel centre: the shared cursor
+  { name: "center", type: "vec3f" },
+  // World units per device pixel
+  { name: "worldPerPixel", type: "f32" },
+  // World directions of screen right and screen down
+  { name: "axisRight", type: "vec3f" },
+  // Crosshair line width in device pixels (0 = none)
+  { name: "crosshairWidth", type: "f32" },
+  { name: "axisDown", type: "vec3f" },
+  { name: "numChannels", type: "u32" },
+  { name: "normalizedSize", type: "vec3f" },
+  { name: "windowCenter", type: "f32" },
+  { name: "datasetSize", type: "vec3f" },
+  { name: "windowWidth", type: "f32" },
+  { name: "screenSize", type: "vec2f" },
+  { name: "floatMin", type: "f32" },
+  { name: "floatMax", type: "f32" },
+  { name: "background", type: "vec4f" },
+  // Shown outside the volume
+  { name: "outside", type: "vec4f" },
+  // Crosshair colours (alpha = opacity): the vertical and horizontal lines
+  { name: "crosshairRight", type: "vec4f" },
+  { name: "crosshairDown", type: "vec4f" },
+  { name: "channelColors", type: "array<vec4f, 6>" },
+  { name: "channelWindowCenter", type: "array<vec4f, 2>" },
+  { name: "channelWindowWidth", type: "array<vec4f, 2>" },
 ]);

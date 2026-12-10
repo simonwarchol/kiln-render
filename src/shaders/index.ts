@@ -21,8 +21,14 @@ import mipWGSL from "./mip.wgsl?raw";
 import raymarchingWGSL from "./raymarching.wgsl?raw";
 import samplingWGSL from "./sampling.wgsl?raw";
 import slicePlanesWGSL from "./slice-planes.wgsl?raw";
+import sliceSampleWGSL from "./slice-sample.wgsl?raw";
+import sliceViewWGSL from "./slice-view.wgsl?raw";
 import slotMaxWGSL from "./slot-max.wgsl?raw";
-import { COMPUTE_UNIFORMS, SLICE_UNIFORMS } from "./uniform-layout.js";
+import {
+  COMPUTE_UNIFORMS,
+  SLICE_UNIFORMS,
+  SLICE_VIEW_UNIFORMS,
+} from "./uniform-layout.js";
 import wireframeWGSL from "./wireframe.wgsl?raw";
 
 // Inject rendering constants into shader source. Atlas size is per-viewer (the
@@ -180,6 +186,21 @@ export function buildSlicePlanesShader(atlasSize: number = ATLAS_SIZE): string {
     sharedBindings,
     injectConfig(commonWGSL, atlasSize),
     samplingWGSL,
+    sliceSampleWGSL,
     slicePlanesWGSL,
+  ].join("\n");
+}
+
+// 2D slice panel shader (SliceView): one cross-section, straight on. Built
+// per-viewer so the injected ATLAS_SIZE matches the atlas texture.
+export function buildSliceViewShader(atlasSize: number = ATLAS_SIZE): string {
+  return [
+    `struct Uniforms {\n${SLICE_VIEW_UNIFORMS.fields}\n}`,
+    `@group(0) @binding(0) var<uniform> uniforms: Uniforms;`,
+    sharedBindings,
+    injectConfig(commonWGSL, atlasSize),
+    samplingWGSL,
+    sliceSampleWGSL,
+    sliceViewWGSL,
   ].join("\n");
 }

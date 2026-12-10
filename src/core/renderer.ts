@@ -18,6 +18,7 @@ import { perfCount, perfOn } from "../utils/perf-log.js";
 import type { Camera } from "./camera.js";
 import { clipToWorld, type DatasetConfig } from "./config.js";
 import { depthCueFor } from "./depth-cue.js";
+import { SLICE_AXIS_COLORS } from "./slice-geometry.js";
 import type { TransferFunction } from "./transfer-function.js";
 import type { VolumeResources } from "./volume-resources.js";
 
@@ -101,6 +102,12 @@ export class Renderer {
   showSliceY = true;
   showSliceZ = true;
 
+  /**
+   * Outline the three slice planes (at sliceX/Y/Z, coloured by their normal
+   * axis as in the 2D slice panels) in any render mode.
+   */
+  showSliceOutlines = false;
+
   // Compute output scale relative to the canvas (the viewer drops to a draft
   // scale while the camera moves or bricks stream in).
   renderScale = 1;
@@ -172,6 +179,9 @@ export class Renderer {
   private wireframeUniformBuffer: GPUBuffer;
   private axisVertexBuffer: GPUBuffer;
   private axisUniformBuffer: GPUBuffer;
+  /** Slice plane outlines: 3 planes × 4 edges × 2 vertices of (pos, colour). */
+  private outlineVertexBuffer: GPUBuffer;
+  private readonly outlineScratch = new Float32Array(3 * 8 * 6);
 
   // Depth
   private depthTexture: GPUTexture;
@@ -295,6 +305,11 @@ export class Renderer {
       0,
       axis.vertices as Float32Array<ArrayBuffer>,
     );
+
+    this.outlineVertexBuffer = device.createBuffer({
+      size: this.outlineScratch.byteLength,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
 
     // Wireframe: mat4 mvp (64)
     this.wireframeUniformBuffer = device.createBuffer({
@@ -888,10 +903,55 @@ export class Renderer {
     d.set(this.channelColors, o.channelColors / 4);
     d.set(this.channelWindowCenter, o.channelWindowCenter / 4);
     d.set(this.channelWindowWidth, o.channelWindowWidth / 4);
+    d.set(this.background, o.background / 4);
     this.device.queue.writeBuffer(
       this.sliceUniformBuffer,
       0,
       d as Float32Array<ArrayBuffer>,
+    );
+  }
+
+  /** Write the slice plane outlines (line list) at the current positions. */
+  private updateSliceOutlines(): void {
+    const ns = this.config.normalizedSize;
+    const positions = [this.sliceX, this.sliceY, this.sliceZ];
+    const out = this.outlineScratch;
+    let i = 0;
+    const corner = (
+      n: number,
+      h: number,
+      v: number,
+      sh: number,
+      sv: number,
+    ) => {
+      const p = [0, 0, 0];
+      p[n] = (positions[n]! - 0.5) * ns[n]!;
+      p[h] = sh * ns[h]! * 0.5;
+      p[v] = sv * ns[v]! * 0.5;
+      const c = SLICE_AXIS_COLORS[n]!;
+      out.set([p[0]!, p[1]!, p[2]!, c[0], c[1], c[2]], i);
+      i += 6;
+    };
+    for (let n = 0; n < 3; n++) {
+      const h = (n + 1) % 3;
+      const v = (n + 2) % 3;
+      const loop: Array<[number, number]> = [
+        [-1, -1],
+        [1, -1],
+        [1, 1],
+        [-1, 1],
+      ];
+      for (let k = 0; k < 4; k++) {
+        const a = loop[k]!;
+        const b = loop[(k + 1) % 4]!;
+        corner(n, h, v, a[0], a[1]);
+        corner(n, h, v, b[0], b[1]);
+      }
+    }
+    this.device.queue.writeBuffer(
+      this.outlineVertexBuffer,
+      0,
+      out as Float32Array<ArrayBuffer>,
     );
   }
 
@@ -1079,6 +1139,25 @@ export class Renderer {
       overlayPass.draw(3);
     }
 
+    // Slice plane outlines and axis share the axis pipeline (vp uniform).
+    if (this.showAxis || this.showSliceOutlines) {
+      this.device.queue.writeBuffer(
+        this.axisUniformBuffer,
+        0,
+        vp as Float32Array<ArrayBuffer>,
+      );
+    }
+
+    // Outlines before the planes: a plane edge at the same depth then
+    // doesn't hide its outline.
+    if (this.showSliceOutlines) {
+      this.updateSliceOutlines();
+      overlayPass.setPipeline(this.axisPipeline);
+      overlayPass.setBindGroup(0, this.axisBindGroup);
+      overlayPass.setVertexBuffer(0, this.outlineVertexBuffer);
+      overlayPass.draw(this.outlineScratch.length / 6);
+    }
+
     // Draw slice planes
     if (this.isSliceMode && this.sliceBindGroup) {
       overlayPass.setPipeline(this.slicePipeline);
@@ -1097,11 +1176,6 @@ export class Renderer {
 
     // Draw axis
     if (this.showAxis) {
-      this.device.queue.writeBuffer(
-        this.axisUniformBuffer,
-        0,
-        vp as Float32Array<ArrayBuffer>,
-      );
       overlayPass.setPipeline(this.axisPipeline);
       overlayPass.setBindGroup(0, this.axisBindGroup);
       overlayPass.setVertexBuffer(0, this.axisVertexBuffer);
