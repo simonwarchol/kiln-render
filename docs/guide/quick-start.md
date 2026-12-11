@@ -117,7 +117,7 @@ xy.pointAt(event.clientX, event.clientY); // 0–1 point under the pointer, or n
 xy.dispose();                             // remove one panel
 ```
 
-All panels share one cursor (`slicePosition`, the same as `sliceX/Y/Z` and the 3D slice planes) and one zoom, and are centred on the cursor, with crosshair lines marking the other two planes (x red, y green, z blue — `SLICE_AXIS_COLORS`). Laid out as `[XY YZ / XZ 3D]`, the crosshairs line up across panels. In a panel: drag to pan, wheel to step one voxel through the slices (shift: ten), ctrl/⌘ + wheel or pinch to zoom, double-click to move the cursor. The demo shows them with `?layout=ortho` or the grid button in the top bar.
+All panels share one cursor (`slicePosition`, the same as `sliceX/Y/Z` and the 3D slice planes) and one zoom, and are centred on the cursor, with crosshair lines marking the other two planes (x red, y green, z blue — `SLICE_AXIS_COLORS`). Laid out as `[XY YZ / XZ 3D]`, the crosshairs line up across panels. In a panel: drag to pan, wheel to step through the slices (each step moves the cursor about two screen pixels, and at least one voxel), pinch to zoom, double-click to move the cursor. The panels add no keyboard shortcuts. The demo shows them with `?layout=ortho` or the grid button in the top bar.
 
 ## Frame hook
 

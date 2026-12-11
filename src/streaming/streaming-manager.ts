@@ -33,6 +33,16 @@ const BACKFILL_BATCH = 8;
 /** Frames after a slice panel moves before the desired set follows it. */
 const SLICE_UPDATE_FRAMES = 3;
 
+/**
+ * Load priority (lower first) of a slice panel's brick `d` world units, in
+ * the panel's plane, from its centre: in (−0.5, 0), so below every 3D-view
+ * priority (camera distances, ≥ 0) and the panels' planes load before the
+ * rest of the volume, but above the coarse fallbacks' −1; nearest first.
+ */
+export function slicePriority(d: number): number {
+  return -1 / (2 + d);
+}
+
 function sameSliceViews(
   a: readonly SliceStreamView[],
   b: readonly SliceStreamView[],
@@ -1638,9 +1648,10 @@ export class StreamingManager {
    * Add the bricks the slice panels' planes cross on screen, split by
    * screen-space error in the plane (a voxel's in-plane size in the panel's
    * CSS pixels; the clip box doesn't apply). A brick the 3D view wants too
-   * keeps the more urgent priority. Slice priorities are in-plane distances
-   * from the panel's centre (0 for bricks under it), so a panel's view loads
-   * ahead of the 3D view's (camera distances).
+   * keeps the more urgent priority. Every plane brick goes ahead of the 3D
+   * view's (see `slicePriority`), nearest the panel's centre first, so the
+   * panels fill in before the rest of the volume even when the 3D camera is
+   * inside it.
    */
   private addSliceBricks(bricks: BrickRequest[]): void {
     if (this.sliceViews.length === 0) return;
@@ -1696,7 +1707,7 @@ export class StreamingManager {
 
         const key = `lod${lod}:${bz}/${by}/${bx}`;
         if (this.emptyBricks.has(key)) return;
-        const priority = Math.sqrt(d2);
+        const priority = slicePriority(Math.sqrt(d2));
         const known = byKey.get(key);
         if (known) {
           known.distance = Math.min(known.distance, priority);

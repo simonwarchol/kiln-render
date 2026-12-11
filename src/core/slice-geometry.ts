@@ -105,6 +105,24 @@ export function stepVoxels(p: number, dim: number, steps: number): number {
   return (Math.min(dim - 1, Math.max(0, i)) + 0.5) / dim;
 }
 
+/**
+ * Voxels along `axis` that one wheel step moves a slice at `zoom` (CSS pixels
+ * per world unit): about `px` on screen, so the cursor moves at the same
+ * speed in the other panels however far out the panels are zoomed, and never
+ * less than one voxel, so a zoomed-in panel still steps slice by slice.
+ */
+export function wheelStepVoxels(
+  axis: number,
+  zoom: number,
+  size: ArrayLike<number>,
+  dimensions: ArrayLike<number>,
+  px: number,
+): number {
+  const pxPerVoxel = (zoom * (size[axis] ?? 1)) / (dimensions[axis] ?? 1);
+  if (!(pxPerVoxel > 0)) return 1;
+  return Math.max(1, Math.round(px / pxPerVoxel));
+}
+
 /** The centre of the voxel a normalised coordinate falls in. */
 export function snapToVoxel(p: number, dim: number): number {
   return stepVoxels(p, dim, 0);

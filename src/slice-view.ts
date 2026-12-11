@@ -10,8 +10,9 @@
  * their axis colours (x red, y green, z blue; see SLICE_AXIS_COLORS).
  *
  * Controls: drag to pan (moves the cursor in the panel's plane); wheel to step
- * through slices, one voxel at a time (shift: ten); ctrl/⌘ + wheel or pinch to
- * zoom; double-click to move the cursor to a point.
+ * through slices (each step moves the cursor about WHEEL_STEP_PX on screen,
+ * and at least one voxel); pinch to zoom; double-click to move the cursor to
+ * a point. No keyboard shortcuts.
  */
 
 import type { DatasetConfig } from "./core/config.js";
@@ -26,6 +27,7 @@ import {
   snapToVoxel,
   stepVoxels,
   type Vec3,
+  wheelStepVoxels,
 } from "./core/slice-geometry.js";
 import type { TransferFunction } from "./core/transfer-function.js";
 import { buildSliceViewShader } from "./shaders/index.js";
@@ -94,10 +96,15 @@ export interface SliceViewHost {
 /** Slice panel presenting to each canvas (the newest owns it). */
 const canvasOwner = new WeakMap<HTMLCanvasElement, SliceView>();
 
-/** Wheel delta (pixels) of one slice step on a trackpad; a mouse notch is one step. */
+/** Wheel delta (pixels) of one slice step on a trackpad. */
 const TRACKPAD_STEP_PX = 25;
-const MOUSE_NOTCH_PX = 50;
-/** Zoom per mouse-wheel notch with ctrl/⌘. */
+/** Wheel delta (pixels) of a mouse notch: one step each. */
+const MOUSE_NOTCH_PX = 100;
+/** A delta at least this large is a mouse wheel, not a trackpad. */
+const MOUSE_MIN_PX = 50;
+/** On-screen distance (CSS px) one slice step moves the cursor. */
+const WHEEL_STEP_PX = 2;
+/** Zoom per wheel notch when ctrl is reported (a mouse with ctrl held). */
 const NOTCH_ZOOM = 1.25;
 
 export class SliceView {
@@ -417,14 +424,14 @@ export class SliceView {
   private onWheel(e: WheelEvent): void {
     e.preventDefault();
     const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1;
-    // Shift + wheel scrolls horizontally on some platforms.
-    const delta = (e.deltaY || (e.shiftKey ? e.deltaX : 0)) * unit;
+    const delta = e.deltaY * unit;
     if (delta === 0) return;
 
-    if (e.ctrlKey || e.metaKey) {
-      // Trackpad pinch arrives as ctrl + wheel with small deltas.
+    if (e.ctrlKey) {
+      // A trackpad pinch arrives as a wheel event with ctrlKey set, so this
+      // is pinch-to-zoom; browsers give no way to tell it from ctrl + wheel.
       const factor =
-        Math.abs(delta) >= MOUSE_NOTCH_PX
+        Math.abs(delta) >= MOUSE_MIN_PX
           ? delta > 0
             ? 1 / NOTCH_ZOOM
             : NOTCH_ZOOM
@@ -434,8 +441,11 @@ export class SliceView {
     }
 
     let steps: number;
-    if (Math.abs(delta) >= MOUSE_NOTCH_PX) {
-      steps = Math.sign(delta);
+    if (Math.abs(delta) >= MOUSE_MIN_PX) {
+      // A fast spin reports bigger deltas: more steps.
+      steps =
+        Math.sign(delta) *
+        Math.max(1, Math.round(Math.abs(delta) / MOUSE_NOTCH_PX));
       this.wheelAccum = 0;
     } else {
       this.wheelAccum += delta;
@@ -443,14 +453,25 @@ export class SliceView {
       this.wheelAccum -= steps * TRACKPAD_STEP_PX;
     }
     if (steps === 0) return;
-    this.stepSlices(e.shiftKey ? steps * 10 : steps);
+    this.stepSlices(steps);
   }
 
-  /** Move the cursor through `steps` voxels along this panel's normal. */
+  /**
+   * Move the cursor `steps` wheel steps along this panel's normal: each about
+   * WHEEL_STEP_PX on screen at the current zoom, and at least one voxel.
+   */
   private stepSlices(steps: number): void {
     const n = SLICE_PLANE_AXES[this.plane][2];
+    const { dimensions, normalizedSize } = this.host.config;
+    const voxels = wheelStepVoxels(
+      n,
+      this.host.zoom,
+      normalizedSize,
+      dimensions,
+      WHEEL_STEP_PX,
+    );
     const p = this.host.slicePosition;
-    p[n] = stepVoxels(p[n], this.host.config.dimensions[n], steps);
+    p[n] = stepVoxels(p[n], dimensions[n], steps * voxels);
     this.host.moveCursor(p);
   }
 

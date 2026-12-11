@@ -15,6 +15,7 @@ import {
   sliceStreamView,
   snapToVoxel,
   stepVoxels,
+  wheelStepVoxels,
 } from "../src/core/slice-geometry.js";
 import type { VolumeMetadata } from "../src/data/data-provider.js";
 import { StreamingManager } from "../src/streaming/streaming-manager.js";
@@ -51,6 +52,18 @@ describe("slice panel geometry", () => {
     expect(stepVoxels(0.95, 10, 5)).toBeCloseTo(0.95);
     expect(stepVoxels(0.05, 10, -5)).toBeCloseTo(0.05);
     expect(snapToVoxel(1, 10)).toBeCloseTo(0.95);
+  });
+
+  it("steps a few screen pixels per wheel step, at least one voxel", () => {
+    // z: 0.25 world units over 1000 voxels.
+    const size = [1, 1, 0.25];
+    const dims = [4000, 4000, 1000];
+    // Zoomed out, 100 px per unit: a z voxel is 0.025 px, so 2 px = 80 voxels.
+    expect(wheelStepVoxels(2, 100, size, dims, 2)).toBe(80);
+    // Zoomed in, 40 000 px per unit: a z voxel is 10 px, so one voxel.
+    expect(wheelStepVoxels(2, 40_000, size, dims, 2)).toBe(1);
+    expect(wheelStepVoxels(0, 100, size, dims, 2)).toBe(80);
+    expect(wheelStepVoxels(0, 0, size, dims, 2)).toBe(1);
   });
 
   it("streams the plane over the visible rectangle", () => {
@@ -215,6 +228,43 @@ describe("streaming for slice panels", () => {
     sm.forceUpdate(farCamera() as never, canvas);
     const lods = desired(sm).map((b) => b.lod);
     expect(Math.min(...lods)).toBe(2);
+  });
+
+  it("loads the panels' planes before the rest of the volume", async () => {
+    const sm = await freshSM();
+    // XY panel at z voxel 100 (brick 1), as above…
+    sm.setSliceViews([
+      {
+        axis: 2,
+        depth: voxelWorld(100),
+        min: [-0.5, -0.5, 0],
+        max: [0.5, 0.5, 0],
+        pixelsPerUnit: 512,
+      },
+    ]);
+    // …with the 3D camera inside the volume, nearer its own bricks than
+    // the plane's far corners are to the panel's centre.
+    const pos: [number, number, number] = [0, 0, 0.3];
+    const view = mat4.lookAt(pos, [0, 0, -1], [0, 1, 0]);
+    sm.forceUpdate(
+      {
+        ...farCamera(),
+        position: new Float32Array(pos),
+        getViewMatrix: () => view,
+      } as never,
+      canvas,
+    );
+    const { loadQueue, coarseFallbackKeys } = sm as unknown as {
+      loadQueue: (Brick & { key: string })[];
+      coarseFallbackKeys: Set<string>;
+    };
+    const queue = loadQueue.filter((b) => !coarseFallbackKeys.has(b.key));
+    const onPlane = (b: Brick) => b.lod === 0 && b.bz === 1;
+    const lastPlane = queue.findLastIndex(onPlane);
+    const firstOther = queue.findIndex((b) => !onPlane(b));
+    expect(queue.filter(onPlane)).toHaveLength(64);
+    expect(firstOther).toBeGreaterThan(-1); // the 3D view wants bricks too
+    expect(lastPlane).toBeLessThan(firstOther);
   });
 
   it("follows a moved panel within a few frames", async () => {
