@@ -4,6 +4,7 @@
  * slots in turn, at most MAX_CHANNELS in all. The sources must share a voxel
  * grid and bit depth; the first one's metadata describes the volume. Slots
  * can't be repointed (`setChannelSource`): open the sources again instead.
+ * The sources split one volume's memory budgets by the channels each shows.
  */
 
 import { MAX_CHANNELS } from "../core/config.js";
@@ -54,6 +55,10 @@ export class CombinedProvider implements DataProvider {
       throw new Error(
         `${this.slots.length} channels: at most ${MAX_CHANNELS} show at once`,
       );
+    }
+    // One volume's caches and decode workers, not one per source.
+    for (const [i, m] of metas.entries()) {
+      this.providers[i]!.setMemoryShare?.(m.numChannels / this.slots.length);
     }
     const perSlot = <T>(get: (m: VolumeMetadata) => T[] | undefined, or: T) =>
       metas.flatMap((m) =>

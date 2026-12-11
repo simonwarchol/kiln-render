@@ -17,6 +17,7 @@
 import {
   LOGICAL_BRICK_SIZE,
   MAX_CHANNELS,
+  memoryScale,
   PHYSICAL_BRICK_SIZE,
 } from "../core/config.js";
 import { ByteLru } from "../utils/byte-lru.js";
@@ -131,7 +132,8 @@ export interface ImarisProviderOptions {
   timepoint?: number;
   /**
    * Worker count (default: half the cores, up to 4, for URLs; cores − 1, up
-   * to 8, for local files). Workers start with the first brick load.
+   * to 8, for local files; fewer for a share of a combined volume). Workers
+   * start with the first brick load.
    */
   workers?: number;
   /** Keep fetched chunks in the Origin Private File System across sessions (default true). */
@@ -276,6 +278,8 @@ export class ImarisDataProvider implements DataProvider {
   allChannels: ImsChannelInfo[] = [];
   /** Source channel index for each active slot. */
   activeChannels: number[] = [];
+  /** Share of the memory budgets and default workers (setMemoryShare). */
+  private memoryShare = 1;
   /** URL of the saved chunk index in use (null: none found). */
   private chunkIndexUrl: string | null = null;
 
@@ -294,6 +298,15 @@ export class ImarisDataProvider implements DataProvider {
 
   setBrickStaleListener(listener: BrickStaleListener | null): void {
     this.staleListener = listener;
+  }
+
+  /**
+   * Use `share` of the chunk caches and default decode workers (a combined
+   * volume's sources split one volume's). Takes effect at the first brick
+   * load, when they are set up.
+   */
+  setMemoryShare(share: number): void {
+    if (share > 0) this.memoryShare = Math.min(1, share);
   }
 
   private rangeSource(): RangeSource {
@@ -556,16 +569,23 @@ export class ImarisDataProvider implements DataProvider {
     // files read at disk speed and can use more.
     const remote = typeof this.source === "string";
     const cores = navigator.hardwareConcurrency || 4;
+    const maxWorkers = remote ? 4 : 8;
+    const defaultWorkers = Math.min(
+      remote ? Math.ceil(cores / 2) : cores - 1,
+      maxWorkers,
+    );
     const n = Math.max(
       1,
       Math.min(
-        this.options.workers ?? (remote ? Math.ceil(cores / 2) : cores - 1),
-        remote ? 4 : 8,
+        this.options.workers ?? Math.round(defaultWorkers * this.memoryShare),
+        maxWorkers,
       ),
     );
+    // Budgets for this machine's memory, and this source's share of them.
+    const scale = memoryScale() * this.memoryShare;
     this.fetcher = new ChunkFetcher(this.raw, {
       signal: this.closing.signal,
-      budgetBytes: remote ? REMOTE_CHUNK_BUDGET : LOCAL_CHUNK_BUDGET,
+      budgetBytes: (remote ? REMOTE_CHUNK_BUDGET : LOCAL_CHUNK_BUDGET) * scale,
       persistKey:
         remote && this.options.persistentCache !== false
           ? new URL(this.source as string, location.href).href
@@ -574,7 +594,10 @@ export class ImarisDataProvider implements DataProvider {
       onCached: (address) => this.chunkCached(address),
       onIdle: () => this.chunksIdle(),
     });
-    const chunkBudget = Math.min(WORKER_CHUNK_BUDGET, DECODED_CHUNK_BUDGET / n);
+    const chunkBudget = Math.min(
+      WORKER_CHUNK_BUDGET,
+      (DECODED_CHUNK_BUDGET * scale) / n,
+    );
     for (let i = 0; i < n; i++) {
       const w = createWorker();
       w.onmessage = (e: MessageEvent<ImsBrickResponse | ImsExtractResponse>) =>

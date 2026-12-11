@@ -4,6 +4,7 @@ import {
   DatasetConfig,
   GRID_SIZE,
   LOGICAL_BRICK_SIZE,
+  memoryScale,
   PHYSICAL_BRICK_SIZE,
 } from "../src/core/config.js";
 
@@ -135,5 +136,19 @@ describe("DatasetConfig", () => {
       expect(cfg.dimensions[0]).toBe(512);
       expect(cfg.voxelSpacing[0]).toBe(1);
     });
+  });
+});
+
+describe("memoryScale", () => {
+  it("keeps the full cache budgets from 16 GiB or when unknown", () => {
+    expect(memoryScale(undefined)).toBe(1);
+    expect(memoryScale(16)).toBe(1);
+    expect(memoryScale(32)).toBe(1);
+  });
+
+  it("halves them from 8 GiB and quarters them below", () => {
+    expect(memoryScale(8)).toBe(0.5);
+    expect(memoryScale(4)).toBe(0.25);
+    expect(memoryScale(0.5)).toBe(0.25);
   });
 });

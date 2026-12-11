@@ -66,9 +66,23 @@ export function adapterMemoryHints(
 }
 
 export function readDeviceMemoryGiB(): number | undefined {
-  const memory = (navigator as Navigator & { deviceMemory?: number })
-    .deviceMemory;
+  const memory = (
+    globalThis.navigator as (Navigator & { deviceMemory?: number }) | undefined
+  )?.deviceMemory;
   return typeof memory === "number" && memory > 0 ? memory : undefined;
+}
+
+/**
+ * Share of kiln's CPU-side cache budgets (decoded bricks, compressed and
+ * decoded chunks) for this machine's memory: all of them from 16 GiB (or
+ * when the browser doesn't say), half from 8 GiB, a quarter below. On
+ * unified-memory machines these share RAM with the GPU atlas.
+ */
+export function memoryScale(
+  deviceMemoryGiB: number | undefined = readDeviceMemoryGiB(),
+): number {
+  if (deviceMemoryGiB === undefined || deviceMemoryGiB >= 16) return 1;
+  return deviceMemoryGiB >= 8 ? 0.5 : 0.25;
 }
 
 // Smallest grid computeAtlasGrid may return — must still hold the pinned base

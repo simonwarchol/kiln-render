@@ -188,6 +188,13 @@ export interface DataProvider {
   setBrickStaleListener?(listener: BrickStaleListener | null): void;
 
   /**
+   * Use `share` (0–1] of the provider's memory budgets (caches, decode
+   * workers) when it shares a volume with other sources. Called before the
+   * first brick load. Optional (Imaris).
+   */
+  setMemoryShare?(share: number): void;
+
+  /**
    * Point channel slot `slot` at another of the dataset's channels without
    * reopening; false if it can't. Optional (Imaris).
    */

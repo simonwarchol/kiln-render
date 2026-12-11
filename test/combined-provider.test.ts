@@ -84,3 +84,15 @@ describe("CombinedProvider", () => {
     await expect(p.initialize()).rejects.toThrow(/same size/);
   });
 });
+
+describe("CombinedProvider memory", () => {
+  it("splits one volume's memory budgets by the channels each source shows", async () => {
+    const a = mockProvider(meta("a.ims", ["DAPI", "CD3", "CD8"]));
+    const b = mockProvider(meta("b.ims", ["extra"]));
+    const setA = vi.fn();
+    a.setMemoryShare = setA;
+    // b doesn't take a share (optional): fine.
+    await new CombinedProvider([a, b]).initialize();
+    expect(setA).toHaveBeenCalledWith(0.75);
+  });
+});

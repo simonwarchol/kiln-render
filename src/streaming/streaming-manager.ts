@@ -10,7 +10,11 @@ import {
   isAABBInFrustum,
 } from "../core/camera.js";
 import type { DatasetConfig } from "../core/config.js";
-import { clipToWorld, LOGICAL_BRICK_SIZE } from "../core/config.js";
+import {
+  clipToWorld,
+  LOGICAL_BRICK_SIZE,
+  memoryScale,
+} from "../core/config.js";
 import type { SliceStreamView } from "../core/slice-geometry.js";
 import type { VolumeResources } from "../core/volume-resources.js";
 import type {
@@ -399,7 +403,7 @@ export class StreamingManager {
     // CPU-side brick cache. Capped in total: with many channels a per-channel
     // budget ran into GiBs of JS memory alongside the GPU atlas.
     this.brickCache = new BrickCache(
-      Math.min(512, 128 * numChannels) * 1024 * 1024,
+      Math.min(512, 128 * numChannels) * 1024 * 1024 * memoryScale(),
     );
 
     // Use page load start time if provided for true time-to-first-render
