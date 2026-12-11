@@ -34,7 +34,7 @@ fn sampleSliceColor(voxelPos: vec3f) -> vec4f {
     let density = clamp((raw - uniforms.floatMin) * floatInvRange, 0.0, 1.0);
     let w = applyWindow(density, uniforms.windowCenter, uniforms.windowWidth);
     let tf = textureSampleLevel(tfTexture, tfSampler, vec2f(w, 0.5), 0.0);
-    return vec4f(tf.rgb * w, w);
+    return vec4f(tf.rgb * tf.a, tf.a);
 }
 
 // Opaque colour of a cross-section point over the background.

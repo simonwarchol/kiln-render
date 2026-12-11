@@ -182,6 +182,8 @@ export class Renderer {
   /** Slice plane outlines: 3 planes × 4 edges × 2 vertices of (pos, colour). */
   private outlineVertexBuffer: GPUBuffer;
   private readonly outlineScratch = new Float32Array(3 * 8 * 6);
+  /** Slice positions the outline vertices were built for. */
+  private readonly outlinePosition = [Number.NaN, Number.NaN, Number.NaN];
 
   // Depth
   private depthTexture: GPUTexture;
@@ -420,23 +422,8 @@ export class Renderer {
       fragment: {
         module: sliceModule,
         entryPoint: "fs",
-        targets: [
-          {
-            format,
-            blend: {
-              color: {
-                srcFactor: "src-alpha",
-                dstFactor: "one-minus-src-alpha",
-                operation: "add",
-              },
-              alpha: {
-                srcFactor: "one",
-                dstFactor: "one-minus-src-alpha",
-                operation: "add",
-              },
-            },
-          },
-        ],
+        // Opaque: the planes draw over the background themselves.
+        targets: [{ format }],
       },
       primitive: { topology: "triangle-list", cullMode: "none" },
       depthStencil,
@@ -913,39 +900,31 @@ export class Renderer {
 
   /** Write the slice plane outlines (line list) at the current positions. */
   private updateSliceOutlines(): void {
+    const at = this.outlinePosition;
+    if (
+      at[0] === this.sliceX &&
+      at[1] === this.sliceY &&
+      at[2] === this.sliceZ
+    ) {
+      return;
+    }
+    at[0] = this.sliceX;
+    at[1] = this.sliceY;
+    at[2] = this.sliceZ;
     const ns = this.config.normalizedSize;
-    const positions = [this.sliceX, this.sliceY, this.sliceZ];
     const out = this.outlineScratch;
     let i = 0;
-    const corner = (
-      n: number,
-      h: number,
-      v: number,
-      sh: number,
-      sv: number,
-    ) => {
-      const p = [0, 0, 0];
-      p[n] = (positions[n]! - 0.5) * ns[n]!;
-      p[h] = sh * ns[h]! * 0.5;
-      p[v] = sv * ns[v]! * 0.5;
-      const c = SLICE_AXIS_COLORS[n]!;
-      out.set([p[0]!, p[1]!, p[2]!, c[0], c[1], c[2]], i);
-      i += 6;
-    };
     for (let n = 0; n < 3; n++) {
       const h = (n + 1) % 3;
       const v = (n + 2) % 3;
-      const loop: Array<[number, number]> = [
-        [-1, -1],
-        [1, -1],
-        [1, 1],
-        [-1, 1],
-      ];
-      for (let k = 0; k < 4; k++) {
-        const a = loop[k]!;
-        const b = loop[(k + 1) % 4]!;
-        corner(n, h, v, a[0], a[1]);
-        corner(n, h, v, b[0], b[1]);
+      // Corners k = 0–3 at (−,−) (+,−) (+,+) (−,+); edge k runs k → k + 1.
+      for (let e = 0; e < 8; e++) {
+        const k = ((e + 1) >> 1) & 3;
+        out[i + n] = (at[n]! - 0.5) * ns[n]!;
+        out[i + h] = (k === 1 || k === 2 ? 0.5 : -0.5) * ns[h]!;
+        out[i + v] = (k >= 2 ? 0.5 : -0.5) * ns[v]!;
+        out.set(SLICE_AXIS_COLORS[n]!, i + 3);
+        i += 6;
       }
     }
     this.device.queue.writeBuffer(

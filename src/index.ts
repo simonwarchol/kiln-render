@@ -11,6 +11,7 @@ export {
   SLICE_PLANE_AXES,
 } from "./core/slice-geometry.js";
 export type { OpacityPoint, TFPreset } from "./core/transfer-function.js";
+export { CombinedProvider } from "./data/combined-provider.js";
 // Data provider interface (implement this to support custom formats)
 export type {
   BitDepth,
@@ -58,7 +59,7 @@ export {
   probeLocalZarr,
   probeRemoteZarr,
 } from "./data/zarr-validator.js";
-export { SliceView } from "./slice-view.js";
+export type { SliceView } from "./slice-view.js";
 // Gaussian splats
 export type { GaussianCloud } from "./splat/cloud.js";
 export {

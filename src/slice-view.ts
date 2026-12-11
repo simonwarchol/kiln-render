@@ -36,8 +36,8 @@ import { SLICE_VIEW_UNIFORMS } from "./shaders/uniform-layout.js";
 /** GPU state shared by a viewer's slice panels. @internal */
 export interface SliceViewPipeline {
   pipeline: GPURenderPipeline;
-  volumeSampler: GPUSampler;
-  tfSampler: GPUSampler;
+  /** Linear, clamped: for the atlas and the transfer function. */
+  sampler: GPUSampler;
 }
 
 /** @internal */
@@ -58,15 +58,7 @@ export function createSliceViewPipeline(
       fragment: { module, entryPoint: "fs", targets: [{ format }] },
       primitive: { topology: "triangle-list" },
     }),
-    volumeSampler: device.createSampler({
-      magFilter: "linear",
-      minFilter: "linear",
-    }),
-    tfSampler: device.createSampler({
-      magFilter: "linear",
-      minFilter: "linear",
-      addressModeU: "clamp-to-edge",
-    }),
+    sampler: device.createSampler({ magFilter: "linear", minFilter: "linear" }),
   };
 }
 
@@ -93,8 +85,8 @@ export interface SliceViewHost {
   detach(view: SliceView): void;
 }
 
-/** Slice panel presenting to each canvas (the newest owns it). */
-const canvasOwner = new WeakMap<HTMLCanvasElement, SliceView>();
+/** The live panel on each canvas: a new one disposes it. */
+const canvasPanel = new WeakMap<HTMLCanvasElement, SliceView>();
 
 /** Wheel delta (pixels) of one slice step on a trackpad. */
 const TRACKPAD_STEP_PX = 25;
@@ -121,7 +113,6 @@ export class SliceView {
   private readonly resizeObserver: ResizeObserver;
   private dirty = true;
   private disposed = false;
-  private showCrosshair_ = true;
   private cssWidth = 0;
   private cssHeight = 0;
 
@@ -145,7 +136,8 @@ export class SliceView {
     const context = canvas.getContext("webgpu");
     if (!context) throw new Error("Failed to get WebGPU canvas context");
     this.context = context;
-    canvasOwner.set(canvas, this);
+    canvasPanel.get(canvas)?.dispose();
+    canvasPanel.set(canvas, this);
     context.configure({ device: host.device, format: host.canvasFormat });
 
     const { device, renderer, transferFunction, pipeline } = host;
@@ -159,9 +151,9 @@ export class SliceView {
       layout: pipeline.pipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: this.uniformBuffer } },
-        { binding: 1, resource: pipeline.volumeSampler },
+        { binding: 1, resource: pipeline.sampler },
         { binding: 2, resource: resources.atlasView(0) },
-        { binding: 3, resource: pipeline.tfSampler },
+        { binding: 3, resource: pipeline.sampler },
         { binding: 4, resource: transferFunction.texture.createView() },
         { binding: 6, resource: resources.indirection.texture.createView() },
         { binding: 8, resource: resources.atlasView(1) },
@@ -193,18 +185,23 @@ export class SliceView {
       signal,
     });
 
+    // Uniforms fixed for the panel: its axes and crosshair colours.
+    const [h, v] = SLICE_PLANE_AXES[plane];
+    const o = SLICE_VIEW_UNIFORMS.offsets;
+    const d = this.scratch;
+    d[o.axisRight / 4 + h] = 1;
+    d[o.axisDown / 4 + v] = 1;
+    d.set(SLICE_AXIS_COLORS[h]!, o.crosshairRight / 4);
+    d[o.crosshairRight / 4 + 3] = 0.85;
+    d.set(SLICE_AXIS_COLORS[v]!, o.crosshairDown / 4);
+    d[o.crosshairDown / 4 + 3] = 0.85;
+    d.set(host.config.normalizedSize, o.normalizedSize / 4);
+    d.set(host.config.dimensions, o.datasetSize / 4);
+    d[o.outside / 4 + 3] = 1;
+
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(canvas);
     this.resize();
-  }
-
-  /** Draw crosshair lines through the cursor (default true). */
-  get showCrosshair(): boolean {
-    return this.showCrosshair_;
-  }
-  set showCrosshair(value: boolean) {
-    this.showCrosshair_ = value;
-    this.dirty = true;
   }
 
   /**
@@ -231,10 +228,8 @@ export class SliceView {
     this.listeners.abort();
     this.resizeObserver.disconnect();
     this.uniformBuffer.destroy();
-    if (canvasOwner.get(this.canvas) === this) {
-      canvasOwner.delete(this.canvas);
-      this.context.unconfigure();
-    }
+    canvasPanel.delete(this.canvas);
+    this.context.unconfigure();
     this.host.detach(this);
   }
 
@@ -247,9 +242,7 @@ export class SliceView {
 
   /** @internal */
   get needsRender(): boolean {
-    return (
-      this.dirty && !this.disposed && canvasOwner.get(this.canvas) === this
-    );
+    return this.dirty && !this.disposed;
   }
 
   /** @internal */
@@ -267,6 +260,7 @@ export class SliceView {
       this.cssWidth,
       this.cssHeight,
       this.host.config.normalizedSize,
+      this.host.config.dimensions,
     );
   }
 
@@ -290,32 +284,29 @@ export class SliceView {
     this.host.layoutChanged();
   }
 
-  /** @internal Draw the panel (the viewer's render loop calls this). */
-  render(): void {
-    if (this.disposed) return;
+  /**
+   * @internal Draw the panel into the frame's `encoder` (the viewer's render
+   * loop calls this).
+   */
+  render(encoder: GPUCommandEncoder): void {
     this.dirty = false;
     const { renderer, config } = this.host;
-    const [h, v] = SLICE_PLANE_AXES[this.plane];
+    const n = SLICE_PLANE_AXES[this.plane][2];
     const o = SLICE_VIEW_UNIFORMS.offsets;
     const d = this.scratch;
-    const dv = this.scratchView;
     const size = config.normalizedSize;
     const pos = this.host.slicePosition;
     const ratio = this.canvas.width / Math.max(1, this.cssWidth);
 
-    d.fill(0);
+    // Centred on the cursor, through the centre of its voxel along the normal
+    // (a cursor between two voxels, moved from another panel, would blend them).
     for (let a = 0; a < 3; a++) {
-      d[o.center / 4 + a] = (pos[a]! - 0.5) * size[a]!;
+      const p = a === n ? snapToVoxel(pos[a]!, config.dimensions[a]!) : pos[a]!;
+      d[o.center / 4 + a] = (p - 0.5) * size[a]!;
     }
     d[o.worldPerPixel / 4] = 1 / (this.host.zoom * ratio);
-    d[o.axisRight / 4 + h] = 1;
-    d[o.axisDown / 4 + v] = 1;
-    d[o.crosshairWidth / 4] = this.showCrosshair_
-      ? Math.max(1, Math.round(ratio))
-      : 0;
-    dv.setUint32(o.numChannels, renderer.numChannels, true);
-    d.set(size, o.normalizedSize / 4);
-    d.set(config.dimensions, o.datasetSize / 4);
+    d[o.crosshairWidth / 4] = Math.max(1, Math.round(ratio));
+    this.scratchView.setUint32(o.numChannels, renderer.numChannels, true);
     d[o.windowCenter / 4] = renderer.windowCenter;
     d[o.windowWidth / 4] = renderer.windowWidth;
     d[o.screenSize / 4] = this.canvas.width;
@@ -324,23 +315,18 @@ export class SliceView {
     d[o.floatMax / 4] = renderer.floatMax;
     const bg = renderer.background;
     d.set(bg, o.background / 4);
-    d.set([bg[0]! * 0.55, bg[1]! * 0.55, bg[2]! * 0.55, 1], o.outside / 4);
-    d.set([...SLICE_AXIS_COLORS[h]!, 0.85], o.crosshairRight / 4);
-    d.set([...SLICE_AXIS_COLORS[v]!, 0.85], o.crosshairDown / 4);
+    for (let c = 0; c < 3; c++) d[o.outside / 4 + c] = bg[c]! * 0.55;
     d.set(renderer.channelColors, o.channelColors / 4);
     d.set(renderer.channelWindowCenter, o.channelWindowCenter / 4);
     d.set(renderer.channelWindowWidth, o.channelWindowWidth / 4);
-
-    const device = this.host.device;
-    device.queue.writeBuffer(
+    this.host.device.queue.writeBuffer(
       this.uniformBuffer,
       0,
       d as Float32Array<ArrayBuffer>,
     );
-    const encoder = device.createCommandEncoder({
-      label: `slice view ${this.plane}`,
-    });
+
     const pass = encoder.beginRenderPass({
+      label: `slice view ${this.plane}`,
       colorAttachments: [
         {
           view: this.context.getCurrentTexture().createView(),
@@ -354,7 +340,6 @@ export class SliceView {
     pass.setBindGroup(0, this.bindGroup);
     pass.draw(3);
     pass.end();
-    device.queue.submit([encoder.finish()]);
   }
 
   // ── Interaction ───────────────────────────────────────────────────────────

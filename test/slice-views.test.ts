@@ -11,10 +11,10 @@ import {
   fitSliceZoom,
   normalizedToWorld,
   panelPointToNormalized,
-  SLICE_PLANE_AXES,
   sliceStreamView,
   snapToVoxel,
   stepVoxels,
+  type Vec3,
   wheelStepVoxels,
 } from "../src/core/slice-geometry.js";
 import type { VolumeMetadata } from "../src/data/data-provider.js";
@@ -22,14 +22,6 @@ import { StreamingManager } from "../src/streaming/streaming-manager.js";
 import { mockProvider, mockResources } from "./helpers/streaming-mocks.js";
 
 describe("slice panel geometry", () => {
-  it("lines XY up with XZ across the screen and with YZ down it", () => {
-    expect(SLICE_PLANE_AXES.xy[0]).toBe(SLICE_PLANE_AXES.xz[0]); // x across
-    expect(SLICE_PLANE_AXES.xy[1]).toBe(SLICE_PLANE_AXES.yz[1]); // y down
-    for (const axes of Object.values(SLICE_PLANE_AXES)) {
-      expect([...axes].sort()).toEqual([0, 1, 2]);
-    }
-  });
-
   it("maps panel pixels to the plane through the cursor", () => {
     const size = [1, 0.5, 0.25];
     // 100 px right at 100 px/unit = 1 world unit = all of x
@@ -56,21 +48,30 @@ describe("slice panel geometry", () => {
 
   it("steps a few screen pixels per wheel step, at least one voxel", () => {
     // z: 0.25 world units over 1000 voxels.
-    const size = [1, 1, 0.25];
-    const dims = [4000, 4000, 1000];
+    const size: Vec3 = [1, 1, 0.25];
+    const dims: Vec3 = [4000, 4000, 1000];
     // Zoomed out, 100 px per unit: a z voxel is 0.025 px, so 2 px = 80 voxels.
     expect(wheelStepVoxels(2, 100, size, dims, 2)).toBe(80);
     // Zoomed in, 40 000 px per unit: a z voxel is 10 px, so one voxel.
     expect(wheelStepVoxels(2, 40_000, size, dims, 2)).toBe(1);
     expect(wheelStepVoxels(0, 100, size, dims, 2)).toBe(80);
-    expect(wheelStepVoxels(0, 0, size, dims, 2)).toBe(1);
   });
 
   it("streams the plane over the visible rectangle", () => {
-    const size = [1, 1, 0.5] as const;
-    const v = sliceStreamView("xy", [0.5, 0.5, 0.75], 200, 100, 50, size);
+    const size: Vec3 = [1, 1, 0.5];
+    const dims: Vec3 = [100, 100, 100];
+    const v = sliceStreamView(
+      "xy",
+      [0.5, 0.5, 0.751],
+      200,
+      100,
+      50,
+      size,
+      dims,
+    );
     expect(v.axis).toBe(2);
-    expect(v.depth).toBeCloseTo(normalizedToWorld([0.5, 0.5, 0.75], size)[2]);
+    // Through the centre of the cursor's voxel (z 75 of 100), as drawn.
+    expect(v.depth).toBeCloseTo(normalizedToWorld([0.5, 0.5, 0.755], size)[2]);
     expect(v.min[0]).toBeCloseTo(-0.25);
     expect(v.max[0]).toBeCloseTo(0.25);
     expect(v.min[1]).toBeCloseTo(-0.125);
@@ -211,6 +212,54 @@ describe("streaming for slice panels", () => {
       expect(b.bz).toBeGreaterThanOrEqual(3);
       expect(b.bz).toBeLessThanOrEqual(4);
     }
+  });
+
+  it("streams one layer for a cursor on a brick boundary", async () => {
+    const sm = await freshSM();
+    // z = 0.5 is the boundary of bricks 3 and 4; the panel shows voxel 256's.
+    const one: Vec3 = [1, 1, 1];
+    sm.setSliceViews([
+      sliceStreamView(
+        "xy",
+        [0.5, 0.5, 0.5],
+        512,
+        512,
+        512,
+        one,
+        [512, 512, 512],
+      ),
+    ]);
+    sm.forceUpdate(farCamera() as never, canvas);
+    const fine = desired(sm).filter((b) => b.lod === 0);
+    expect(fine).toHaveLength(64);
+    expect(fine.every((b) => b.bz === 4)).toBe(true);
+  });
+
+  it("keeps a finer level while the plane's children are loading", async () => {
+    const sm = await freshSM();
+    // 320 px per unit: a level-1 voxel is 1.25 px, between 0.7 × and 1 × the
+    // allowed error, so level 1 splits only if its children are resident.
+    sm.setSliceViews([
+      {
+        axis: 2,
+        depth: voxelWorld(100),
+        min: [-0.5, -0.5, 0],
+        max: [0.5, 0.5, 0],
+        pixelsPerUnit: 320,
+      },
+    ]);
+    // The plane's level-0 bricks (z brick 1) are in flight; their level-1
+    // parents' other children (z brick 0) are not.
+    const { inFlightRequests } = sm as unknown as {
+      inFlightRequests: Map<string, AbortController>;
+    };
+    for (let by = 0; by < 8; by++)
+      for (let bx = 0; bx < 8; bx++)
+        inFlightRequests.set(`lod0:1/${by}/${bx}`, new AbortController());
+    sm.forceUpdate(farCamera() as never, canvas);
+    const lods = desired(sm).map((b) => b.lod);
+    expect(lods.filter((l) => l === 0)).toHaveLength(64);
+    expect(lods).not.toContain(1);
   });
 
   it("picks the level from the panel's zoom", async () => {

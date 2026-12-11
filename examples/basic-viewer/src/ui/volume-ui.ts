@@ -663,7 +663,6 @@ export class VolumeUI {
     this.updateTFPreview();
   }
 
-  /** Sync UI params from current renderer/camera state (e.g. after applying URL params) */
   /** Match the slice sliders to the renderer (slice panels move the cursor). */
   syncSlicePositions(): void {
     const dims = this.viewer.metadata.dimensions;
@@ -677,6 +676,7 @@ export class VolumeUI {
     });
   }
 
+  /** Sync UI params from current renderer/camera state (e.g. after applying URL params) */
   syncFromState(): void {
     this.params.renderMode = this.renderer.volumeRenderMode;
     this.params.isoValue = this.renderer.isoValue;

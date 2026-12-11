@@ -39,25 +39,8 @@ const SLICE_UPDATE_FRAMES = 3;
  * priority (camera distances, ≥ 0) and the panels' planes load before the
  * rest of the volume, but above the coarse fallbacks' −1; nearest first.
  */
-export function slicePriority(d: number): number {
+function slicePriority(d: number): number {
   return -1 / (2 + d);
-}
-
-function sameSliceViews(
-  a: readonly SliceStreamView[],
-  b: readonly SliceStreamView[],
-): boolean {
-  if (a.length !== b.length) return false;
-  return a.every((v, i) => {
-    const w = b[i]!;
-    return (
-      v.axis === w.axis &&
-      v.depth === w.depth &&
-      v.pixelsPerUnit === w.pixelsPerUnit &&
-      v.min.every((x, k) => x === w.min[k]) &&
-      v.max.every((x, k) => x === w.max[k])
-    );
-  });
 }
 
 export interface BrickRequest {
@@ -329,7 +312,7 @@ export class StreamingManager {
     null;
 
   /** Slice panels' planes (see `setSliceViews`), streamed with the 3D view. */
-  private sliceViews: SliceStreamView[] = [];
+  private sliceViews: readonly SliceStreamView[] = [];
   /** Bumped when the slice views change; the desired set was computed for `computedSliceVersion`. */
   private sliceVersion = 0;
   private computedSliceVersion = 0;
@@ -1280,17 +1263,12 @@ export class StreamingManager {
   }
 
   /**
-   * The slice panels' views (see `SliceView`), set every frame: the bricks
-   * their planes cross on screen stream with the 3D view's, at the detail
-   * each panel shows. A change is followed within a few frames.
+   * The slice panels' views (see `SliceView`), set when they change: the
+   * bricks their planes cross on screen stream with the 3D view's, at the
+   * detail each panel shows, within a few frames.
    */
   setSliceViews(views: readonly SliceStreamView[]): void {
-    if (sameSliceViews(this.sliceViews, views)) return;
-    this.sliceViews = views.map((v) => ({
-      ...v,
-      min: [...v.min],
-      max: [...v.max],
-    }));
+    this.sliceViews = views;
     this.sliceVersion++;
   }
 
@@ -1693,7 +1671,7 @@ export class StreamingManager {
         } else if (error > this.maxPixelError) {
           split = lod > 0;
         } else if (lod > 0 && error > this.maxPixelError * 0.7) {
-          split = this.hasResidentChildren(bx, by, bz, lod);
+          split = this.hasResidentChildren(bx, by, bz, lod, view);
         } else {
           split = false;
         }
@@ -2231,11 +2209,16 @@ export class StreamingManager {
    * loaded, in flight or known empty. "Any child" kept all 8 siblings
    * requested once one of them had loaded.
    */
+  /**
+   * Whether a brick's children (only those `plane` crosses, if given) are
+   * all loaded, loading or known-empty.
+   */
   private hasResidentChildren(
     bx: number,
     by: number,
     bz: number,
     lod: number,
+    plane?: SliceStreamView,
   ): boolean {
     const finerLod = lod - 1;
     const finer = this.levelsByLod[finerLod];
@@ -2248,6 +2231,11 @@ export class StreamingManager {
           const cy = by * 2 + dy;
           const cz = bz * 2 + dz;
           if (cx >= gx || cy >= gy || cz >= gz) continue;
+          if (plane) {
+            const { min, max } = this.getBrickAABB(cx, cy, cz, finerLod);
+            const n = plane.axis;
+            if (plane.depth < min[n]! || plane.depth > max[n]!) continue;
+          }
           const childKey = `lod${finerLod}:${cz}/${cy}/${cx}`;
           if (
             !this.loadedBricks.has(childKey) &&

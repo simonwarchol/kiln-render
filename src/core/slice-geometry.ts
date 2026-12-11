@@ -6,7 +6,7 @@
  */
 
 export type Vec3 = [number, number, number];
-type Axis = 0 | 1 | 2;
+export type Axis = 0 | 1 | 2;
 
 /** A cross-section panel, named by the two axes it shows. */
 export type SlicePlane = "xy" | "xz" | "yz";
@@ -50,13 +50,13 @@ export interface SliceStreamView {
 
 /** Normalised point (0–1 per axis) → world. */
 export function normalizedToWorld(
-  p: ArrayLike<number>,
-  size: ArrayLike<number>,
+  p: Readonly<Vec3>,
+  size: Readonly<Vec3>,
 ): Vec3 {
   return [
-    ((p[0] ?? 0.5) - 0.5) * (size[0] ?? 1),
-    ((p[1] ?? 0.5) - 0.5) * (size[1] ?? 1),
-    ((p[2] ?? 0.5) - 0.5) * (size[2] ?? 1),
+    (p[0] - 0.5) * size[0],
+    (p[1] - 0.5) * size[1],
+    (p[2] - 0.5) * size[2],
   ];
 }
 
@@ -67,16 +67,16 @@ export function normalizedToWorld(
  */
 export function panelPointToNormalized(
   plane: SlicePlane,
-  position: ArrayLike<number>,
+  position: Readonly<Vec3>,
   dx: number,
   dy: number,
   zoom: number,
-  size: ArrayLike<number>,
+  size: Readonly<Vec3>,
 ): Vec3 {
   const [h, v] = SLICE_PLANE_AXES[plane];
-  const p: Vec3 = [position[0] ?? 0.5, position[1] ?? 0.5, position[2] ?? 0.5];
-  p[h] += dx / zoom / (size[h] ?? 1);
-  p[v] += dy / zoom / (size[v] ?? 1);
+  const p: Vec3 = [...position];
+  p[h] += dx / zoom / size[h];
+  p[v] += dy / zoom / size[v];
   return p;
 }
 
@@ -86,14 +86,13 @@ export function panelPointToNormalized(
  */
 export function fitSliceZoom(
   plane: SlicePlane,
-  size: ArrayLike<number>,
+  size: Readonly<Vec3>,
   width: number,
   height: number,
   margin = 0.95,
 ): number {
   const [h, v] = SLICE_PLANE_AXES[plane];
-  const zoom = Math.min(width / (size[h] ?? 1), height / (size[v] ?? 1));
-  return Math.max(1e-6, zoom * margin);
+  return Math.min(width / size[h], height / size[v]) * margin;
 }
 
 /**
@@ -101,7 +100,7 @@ export function fitSliceZoom(
  * landing on a voxel centre inside the volume.
  */
 export function stepVoxels(p: number, dim: number, steps: number): number {
-  const i = Math.floor(p * dim) + Math.trunc(steps);
+  const i = Math.floor(p * dim) + steps;
   return (Math.min(dim - 1, Math.max(0, i)) + 0.5) / dim;
 }
 
@@ -112,14 +111,13 @@ export function stepVoxels(p: number, dim: number, steps: number): number {
  * less than one voxel, so a zoomed-in panel still steps slice by slice.
  */
 export function wheelStepVoxels(
-  axis: number,
+  axis: Axis,
   zoom: number,
-  size: ArrayLike<number>,
-  dimensions: ArrayLike<number>,
+  size: Readonly<Vec3>,
+  dimensions: Readonly<Vec3>,
   px: number,
 ): number {
-  const pxPerVoxel = (zoom * (size[axis] ?? 1)) / (dimensions[axis] ?? 1);
-  if (!(pxPerVoxel > 0)) return 1;
+  const pxPerVoxel = (zoom * size[axis]) / dimensions[axis];
   return Math.max(1, Math.round(px / pxPerVoxel));
 }
 
@@ -129,19 +127,23 @@ export function snapToVoxel(p: number, dim: number): number {
 }
 
 /**
- * The bricks a panel needs: its plane, over the world rectangle it shows
- * (`width` × `height` CSS pixels around `position`, at `zoom`).
+ * The bricks a panel needs: its plane (through the centre of the voxel the
+ * cursor is in, as drawn), over the world rectangle it shows (`width` ×
+ * `height` CSS pixels around `position`, at `zoom`).
  */
 export function sliceStreamView(
   plane: SlicePlane,
-  position: ArrayLike<number>,
+  position: Readonly<Vec3>,
   zoom: number,
   width: number,
   height: number,
-  size: ArrayLike<number>,
+  size: Readonly<Vec3>,
+  dimensions: Readonly<Vec3>,
 ): SliceStreamView {
   const [h, v, n] = SLICE_PLANE_AXES[plane];
-  const centre = normalizedToWorld(position, size);
+  const p: Vec3 = [...position];
+  p[n] = snapToVoxel(p[n], dimensions[n]);
+  const centre = normalizedToWorld(p, size);
   const min: Vec3 = [...centre];
   const max: Vec3 = [...centre];
   const halfW = width / 2 / zoom;

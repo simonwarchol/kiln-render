@@ -16,7 +16,7 @@ import {
 const PANELS: Array<SlicePlane | "3d"> = ["xy", "yz", "xz", "3d"];
 
 const HELP =
-  "Drag: pan · Wheel: next slice (Shift: ×10) · Ctrl/⌘ + wheel or pinch: zoom · Double-click: move the cursor";
+  "Drag: pan · Wheel: step through slices · Pinch: zoom · Double-click: move the cursor";
 
 export class OrthoLayout {
   private grid: HTMLElement | null = null;

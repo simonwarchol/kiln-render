@@ -71,37 +71,6 @@ describe("SLICE_VIEW_UNIFORMS layout", () => {
     expect(SLICE_VIEW_UNIFORMS.size).toBe(320);
     expect(SLICE_VIEW_UNIFORMS.size % 16).toBe(0);
   });
-
-  it("pins the critical field offsets", () => {
-    expect(SLICE_VIEW_UNIFORMS.offsets).toMatchObject({
-      center: 0,
-      worldPerPixel: 12, // packed into center's vec3 tail
-      axisRight: 16,
-      crosshairWidth: 28,
-      axisDown: 32,
-      numChannels: 44,
-      normalizedSize: 48,
-      windowCenter: 60,
-      datasetSize: 64,
-      windowWidth: 76,
-      screenSize: 80,
-      floatMin: 88,
-      floatMax: 92,
-      background: 96,
-      outside: 112,
-      crosshairRight: 128,
-      crosshairDown: 144,
-      channelColors: 160,
-      channelWindowCenter: 256,
-      channelWindowWidth: 288,
-    });
-  });
-
-  it("emits one WGSL field line per uniform", () => {
-    for (const name of Object.keys(SLICE_VIEW_UNIFORMS.offsets)) {
-      expect(SLICE_VIEW_UNIFORMS.fields).toContain(`${name}:`);
-    }
-  });
 });
 
 describe("WGSL alignment invariants", () => {

@@ -137,7 +137,7 @@ export const SLICE_VIEW_UNIFORMS = defineUniformStruct([
   { name: "worldPerPixel", type: "f32" },
   // World directions of screen right and screen down
   { name: "axisRight", type: "vec3f" },
-  // Crosshair line width in device pixels (0 = none)
+  // Crosshair line width in device pixels
   { name: "crosshairWidth", type: "f32" },
   { name: "axisDown", type: "vec3f" },
   { name: "numChannels", type: "u32" },

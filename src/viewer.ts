@@ -19,7 +19,6 @@ import { Renderer, type VolumeRenderMode } from "./core/renderer.js";
 import {
   fitSliceZoom,
   type SlicePlane,
-  type SliceStreamView,
   type Vec3,
 } from "./core/slice-geometry.js";
 import { type TFPreset, TransferFunction } from "./core/transfer-function.js";
@@ -327,6 +326,9 @@ const DRAFT_AFTER_MOVE_MS = 150;
 
 /** Viewer currently presenting to each canvas. */
 const canvasOwner = new WeakMap<HTMLCanvasElement, KilnViewer>();
+/** The latest `create` call on each canvas (calls are numbered). */
+const latestCreate = new WeakMap<HTMLCanvasElement, number>();
+let creates = 0;
 
 /**
  * Fit density for MIP builds. MIP ignores density, but the fit derives
@@ -362,6 +364,8 @@ export class KilnViewer {
   private sliceZoom_: number | null = null;
   /** Slice positions the panels last saw (changes may come via the renderer). */
   private readonly seenSlicePosition = [Number.NaN, Number.NaN, Number.NaN];
+  /** The panels' cursor, zoom or sizes changed: re-send what they stream. */
+  private sliceStreamsStale = false;
 
   /** Splat display mode (see `displayMode`). */
   private displayMode_: DisplayMode = "volume";
@@ -406,15 +410,19 @@ export class KilnViewer {
     dataProvider: DataProvider,
     metadata: VolumeMetadata,
     config: DatasetConfig,
+    /** Created by the canvas's latest `create` call. */
+    latest: boolean,
   ) {
     this.device = device;
     this.canvas = canvas;
     this.context = context;
     this.canvasFormat = navigator.gpu.getPreferredCanvasFormat();
-    // The newest viewer on a canvas owns it: a previous one being disposed
-    // (or still finishing its create) never reconfigures it.
-    canvasOwner.set(canvas, this);
-    context.configure({ device, format: this.canvasFormat });
+    // The canvas is its most recently requested viewer's: an earlier one
+    // that finishes creating later, or is being disposed, never takes it.
+    if (latest) {
+      canvasOwner.set(canvas, this);
+      context.configure({ device, format: this.canvasFormat });
+    }
     this.renderer = renderer;
     this.camera = camera;
     this.transferFunction = transferFunction;
@@ -451,6 +459,8 @@ export class KilnViewer {
     dataProvider: DataProvider,
     options: ViewerOptions = {},
   ): Promise<KilnViewer> {
+    const call = ++creates;
+    latestCreate.set(canvas, call);
     // WebGPU init
     const adapter = await navigator.gpu?.requestAdapter({
       powerPreference: "high-performance",
@@ -462,7 +472,7 @@ export class KilnViewer {
     const format = navigator.gpu.getPreferredCanvasFormat();
     const context = canvas.getContext("webgpu");
     if (!context) throw new Error("Failed to get WebGPU canvas context");
-    // Configured by the constructor, once nothing can be awaited any more.
+    // Configured by the constructor (for the latest create on the canvas).
 
     // Metadata. 16-bit data lives in r16float atlases (a core, filterable
     // format); built-in providers convert into it.
@@ -670,6 +680,7 @@ export class KilnViewer {
       dataProvider,
       metadata,
       config,
+      latestCreate.get(canvas) === call,
     );
     if (options.pixelRatio !== undefined)
       viewer.pixelRatio = options.pixelRatio;
@@ -816,11 +827,6 @@ export class KilnViewer {
     return view;
   }
 
-  /** The slice panels showing this viewer's volume. */
-  get sliceViews(): readonly SliceView[] {
-    return this.sliceViews_;
-  }
-
   /**
    * The cursor the slice panels centre on, 0–1 per axis: where the three
    * slice planes cross (the renderer's sliceX/Y/Z, also used by the 3D
@@ -853,16 +859,17 @@ export class KilnViewer {
       value === null || !Number.isFinite(value)
         ? null
         : Math.min(this.maxSliceZoom(), Math.max(1e-3, value));
+    this.sliceStreamsStale = true;
     for (const view of this.sliceViews_) view.markDirty();
   }
 
   /** The zoom slice panels draw at: `sliceZoom`, or the fit. */
   private effectiveSliceZoom(): number {
-    return this.sliceZoom_ ?? this.fitSliceZoom();
+    return this.sliceZoom_ ?? this.fittedSliceZoom();
   }
 
   /** Largest zoom that fits the volume in every panel (1 with no panels). */
-  private fitSliceZoom(): number {
+  private fittedSliceZoom(): number {
     let zoom = Number.POSITIVE_INFINITY;
     for (const view of this.sliceViews_) {
       const [w, h] = view.cssSize;
@@ -919,23 +926,25 @@ export class KilnViewer {
         }
       },
       zoomBy: (factor) => {
-        const fit = this.fitSliceZoom();
+        const fit = this.fittedSliceZoom();
         this.sliceZoom = Math.max(fit / 8, this.effectiveSliceZoom() * factor);
       },
-      layoutChanged: () => {
-        // A fitted zoom depends on every panel's size.
-        if (this.sliceZoom_ === null) {
-          for (const view of this.sliceViews_) view.markDirty();
-        }
-      },
+      layoutChanged: () => this.slicePanelsChanged(),
       detach: (view) => {
         this.sliceViews_ = this.sliceViews_.filter((v) => v !== view);
-        if (this.sliceZoom_ === null) {
-          for (const v of this.sliceViews_) v.markDirty();
-        }
+        this.slicePanelsChanged();
       },
     };
     return this.sliceHost_;
+  }
+
+  /** A panel was added, removed or resized. */
+  private slicePanelsChanged(): void {
+    this.sliceStreamsStale = true;
+    // A fitted zoom depends on every panel's size.
+    if (this.sliceZoom_ === null) {
+      for (const view of this.sliceViews_) view.markDirty();
+    }
   }
 
   /**
@@ -952,6 +961,7 @@ export class KilnViewer {
     seen[0] = r.sliceX;
     seen[1] = r.sliceY;
     seen[2] = r.sliceZ;
+    this.sliceStreamsStale = true;
     for (const view of this.sliceViews_) view.markDirty();
     if (r.showSliceOutlines || r.volumeRenderMode === "slice") {
       this.dirty = true;
@@ -1021,7 +1031,8 @@ export class KilnViewer {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    for (const view of [...this.sliceViews_]) view.dispose();
+    // Each dispose replaces sliceViews_ (see detach), so this loop is safe.
+    for (const view of this.sliceViews_) view.dispose();
     this.splatLayer?.destroy();
     cancelAnimationFrame(this.rafHandle);
     clearTimeout(this.resizeTimer);
@@ -1393,12 +1404,12 @@ export class KilnViewer {
 
     // Slice panels stream the bricks their planes cross, with the 3D view's.
     this.syncSlicePosition();
-    const sliceStreams: SliceStreamView[] = [];
-    for (const view of this.sliceViews_) {
-      const stream = view.streamView();
-      if (stream) sliceStreams.push(stream);
+    if (this.sliceStreamsStale) {
+      this.sliceStreamsStale = false;
+      this.streamingManager.setSliceViews(
+        this.sliceViews_.flatMap((v) => v.streamView() ?? []),
+      );
     }
-    this.streamingManager.setSliceViews(sliceStreams);
 
     // Always run streaming (may trigger onDirty via resetAccumulation)
     this.streamingManager.update(this.camera, this.canvas);
@@ -1452,8 +1463,14 @@ export class KilnViewer {
       }
       // Slice panels are one texture read per pixel and channel: always
       // full resolution, no accumulation.
-      for (const view of this.sliceViews_) {
-        if (view.needsRender) view.render();
+      if (slicesNeedRender) {
+        const encoder = this.device.createCommandEncoder({
+          label: "slice views",
+        });
+        for (const view of this.sliceViews_) {
+          if (view.needsRender) view.render(encoder);
+        }
+        this.device.queue.submit([encoder.finish()]);
       }
       this.gpuBusy = true;
       const idle = () => {
