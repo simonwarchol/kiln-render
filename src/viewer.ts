@@ -1357,9 +1357,21 @@ export class KilnViewer {
     }
   }
 
-  /** Render one frame immediately (used for previews while paused). */
+  /**
+   * Render one frame immediately, slice panels too (previews while paused;
+   * a canvas can be copied, as with `drawImage`, until the task ends).
+   */
   renderNow(): void {
     this.renderFrame();
+    this.renderSlices(this.sliceViews_);
+  }
+
+  /** Draw slice panels, in one command encoder. */
+  private renderSlices(views: readonly SliceView[]): void {
+    if (views.length === 0) return;
+    const encoder = this.device.createCommandEncoder({ label: "slice views" });
+    for (const view of views) view.render(encoder);
+    this.device.queue.submit([encoder.finish()]);
   }
 
   private resize(): void {
@@ -1464,13 +1476,7 @@ export class KilnViewer {
       // Slice panels are one texture read per pixel and channel: always
       // full resolution, no accumulation.
       if (slicesNeedRender) {
-        const encoder = this.device.createCommandEncoder({
-          label: "slice views",
-        });
-        for (const view of this.sliceViews_) {
-          if (view.needsRender) view.render(encoder);
-        }
-        this.device.queue.submit([encoder.finish()]);
+        this.renderSlices(this.sliceViews_.filter((v) => v.needsRender));
       }
       this.gpuBusy = true;
       const idle = () => {
