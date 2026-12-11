@@ -4,6 +4,7 @@
  * Range requests or local Blobs.
  */
 
+export { boxMeetsRange, ChunkTree } from "./chunk-tree.js";
 export { decodeChunk, type Hdf5Filter } from "./filters.js";
 export {
   type Hdf5AttrValue,

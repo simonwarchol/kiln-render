@@ -14,6 +14,7 @@
  */
 
 import {
+  type Hdf5ChunkRef,
   Hdf5Dataset,
   type Hdf5File,
   Hdf5Group,
@@ -76,29 +77,44 @@ function gridOf(ds: Hdf5Dataset): { chunkShape: Vec3; grid: Vec3 } {
   return { chunkShape, grid };
 }
 
-/** The dataset's chunk table, from its chunk index in the file. */
-export async function readChunkTable(ds: Hdf5Dataset): Promise<ChunkTable> {
+/** Address of a chunk not looked up yet (see `emptyChunkTable`). */
+export const UNREAD = -2;
+
+/**
+ * A table for the dataset with every chunk `UNREAD`, to fill as regions are
+ * looked up (`setChunk`); unallocated chunks then need setting to -1.
+ */
+export function emptyChunkTable(ds: Hdf5Dataset): ChunkTable {
   const { chunkShape, grid } = gridOf(ds);
-  const n = grid[0] * grid[1] * grid[2];
-  const table: ChunkTable = {
+  return {
     chunkShape,
     grid,
-    address: new Float64Array(n).fill(-1),
-    size: new Uint32Array(n),
+    address: new Float64Array(grid[0] * grid[1] * grid[2]).fill(UNREAD),
+    size: new Uint32Array(grid[0] * grid[1] * grid[2]),
     filterMask: new Map(),
   };
+}
+
+/** Record one chunk of the dataset (offsets in dataset order) in its table. */
+export function setChunk(table: ChunkTable, ref: Hdf5ChunkRef): void {
+  const { chunkShape: cs, grid } = table;
+  const cx = Math.floor(ref.offset[2]! / cs[0]);
+  const cy = Math.floor(ref.offset[1]! / cs[1]);
+  const cz = Math.floor(ref.offset[0]! / cs[2]);
+  if (cx >= grid[0] || cy >= grid[1] || cz >= grid[2]) return;
+  const i = (cz * grid[1] + cy) * grid[0] + cx;
+  table.address[i] = ref.address;
+  table.size[i] = ref.size;
+  if (ref.filterMask !== 0) table.filterMask.set(i, ref.filterMask);
+  else table.filterMask.delete(i);
+}
+
+/** The dataset's chunk table, from its whole chunk index in the file. */
+export async function readChunkTable(ds: Hdf5Dataset): Promise<ChunkTable> {
+  const table = emptyChunkTable(ds);
+  table.address.fill(-1);
   if (!ds.chunkShape) return table;
-  for (const ref of await ds.chunks()) {
-    const i =
-      (Math.floor(ref.offset[0]! / chunkShape[2]) * grid[1] +
-        Math.floor(ref.offset[1]! / chunkShape[1])) *
-        grid[0] +
-      Math.floor(ref.offset[2]! / chunkShape[0]);
-    if (i >= n) continue;
-    table.address[i] = ref.address;
-    table.size[i] = ref.size;
-    if (ref.filterMask !== 0) table.filterMask.set(i, ref.filterMask);
-  }
+  for (const ref of await ds.chunks()) setChunk(table, ref);
   return table;
 }
 

@@ -10,18 +10,26 @@ export interface BTree1Entry {
   child: number;
 }
 
+/** One v1 B-tree node: its children in key order and the key after the last. */
+export interface BTree1Node {
+  /** 0 for leaves */
+  level: number;
+  entries: BTree1Entry[];
+  /** Upper bound of the last child's keys */
+  lastKey: Uint8Array;
+}
+
 /**
- * Walk a version 1 B-tree and return all leaf-level entries. `keySize` is
- * the per-key byte size (type 0: size of lengths; type 1: 8 + 8*ndims).
- * `kHint` is the expected node K (nodes hold up to 2K children); whole nodes
- * of that size are fetched in one read. Sibling subtrees are read in parallel.
+ * Read one version 1 B-tree node. `keySize` is the per-key byte size (type
+ * 0: size of lengths; type 1: 8 + 8*ndims). `kHint` is the expected node K
+ * (nodes hold up to 2K children); a whole node of that size is one read.
  */
-export async function btree1Leaves(
+export async function btree1Node(
   ctx: Hdf5Context,
   addr: number,
   keySize: number,
   kHint = 32,
-): Promise<BTree1Entry[]> {
+): Promise<BTree1Node> {
   const O = ctx.sizeOfOffsets;
   const headerSize = 8 + 2 * O;
   const guess = headerSize + 2 * kHint * (keySize + O) + keySize;
@@ -44,9 +52,23 @@ export async function btree1Leaves(
     const child = c.offset();
     if (child !== null) entries.push({ key, child });
   }
-  if (level === 0) return entries;
+  return { level, entries, lastKey: c.bytes(keySize) };
+}
+
+/**
+ * Walk a version 1 B-tree and return all leaf-level entries (see
+ * `btree1Node`). Sibling subtrees are read in parallel.
+ */
+export async function btree1Leaves(
+  ctx: Hdf5Context,
+  addr: number,
+  keySize: number,
+  kHint = 32,
+): Promise<BTree1Entry[]> {
+  const node = await btree1Node(ctx, addr, keySize, kHint);
+  if (node.level === 0) return node.entries;
   const sub = await Promise.all(
-    entries.map((e) => btree1Leaves(ctx, e.child, keySize, kHint)),
+    node.entries.map((e) => btree1Leaves(ctx, e.child, keySize, kHint)),
   );
   return sub.flat();
 }

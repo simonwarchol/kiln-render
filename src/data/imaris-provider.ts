@@ -33,6 +33,7 @@ import { UnsupportedDatasetError } from "./data-provider.js";
 import {
   blobRangeSource,
   type CachedRangeSource,
+  type ChunkTree,
   cachedRangeSource,
   Hdf5Dataset,
   Hdf5File,
@@ -45,7 +46,10 @@ import {
   buildImsChunkIndex,
   ChunkIndexFile,
   type ChunkTable,
+  emptyChunkTable,
   readChunkTable,
+  setChunk,
+  UNREAD,
 } from "./imaris/chunk-index-file.js";
 import { imsBrickIsEmpty } from "./imaris/empty-bricks.js";
 import type {
@@ -95,16 +99,16 @@ const META_PAGES_AFTER_INDEX = 256;
 /**
  * Metadata reads (mostly chunk-index nodes, scattered 16 KB pages) running
  * at once while chunks are being fetched: browsers allow ~6 connections per
- * host, and a level's index can be hundreds of reads per channel.
+ * host, and the reads a brick waits on yield to its chunks.
  */
 const META_READS_WHILE_FETCHING = 2;
 /**
- * …and while only background index reads run, with chunk reads idle (they
- * pause while chunks are fetched): at most the connections a browser opens
- * per host, so none queue behind them and chunk reads that start meanwhile
- * wait one round trip at most.
+ * …and with chunk reads idle: the connections a browser opens per host, so
+ * none queue behind them and chunk reads that start meanwhile wait one round
+ * trip at most. Never unbounded: thousands of reads at once (a large
+ * level's whole index) fail with ERR_INSUFFICIENT_RESOURCES.
  */
-const META_READS_IN_BACKGROUND = 6;
+const META_READS_IDLE = 6;
 /** Clamped brick channels watched for their missing chunks (oldest dropped). */
 const MAX_CLAMPED = 65_536;
 /** Stale-brick reports are batched over this long. */
@@ -179,6 +183,13 @@ function ownerOf(address: number, n: number): number {
  */
 interface DatasetIndex extends ChunkTable {
   dataset: Hdf5Dataset;
+  /**
+   * The file's chunk tree, when the table is filled region by region as
+   * bricks need it (chunks `UNREAD` until then); null when it is complete.
+   */
+  tree: ChunkTree | null;
+  /** Leaves of `tree` read into the table. */
+  leaves: Set<number>;
 }
 
 const chunkIndex = (idx: DatasetIndex, cx: number, cy: number, cz: number) =>
@@ -212,12 +223,16 @@ export class ImarisDataProvider implements DataProvider {
   private readonly datasetIndex = new Map<string, Promise<DatasetIndex>>();
   /** Chunk indexes being read (the metadata page cache is large meanwhile). */
   private indexReads = 0;
-  /** Indexes read in full, by `level:channel`. */
+  /** Indexes open (complete, or filled as bricks need them), by `level:channel`. */
   private readonly indexReady = new Set<string>();
+  /** Chunk-tree reads under way (region lookups and inner-node prefetch). */
+  private searches = 0;
   /** Waits on an index by a brick load (the rest are background reads). */
   private urgentIndexWaits = 0;
   /** Background index reads are under way (one index at a time). */
   private prefetching = false;
+  /** Aborted on dispose: reads still running free their connections. */
+  private readonly closing = new AbortController();
   /** Metadata reads in flight, and those waiting for a slot. */
   private metaReads = 0;
   private readonly metaWaiting: Array<() => void> = [];
@@ -307,18 +322,19 @@ export class ImarisDataProvider implements DataProvider {
   /**
    * `src` for metadata reads, which yield to chunk reads: while the chunk
    * fetcher is busy at most META_READS_WHILE_FETCHING run at once (none if
-   * only background index reads want them), and otherwise
-   * META_READS_IN_BACKGROUND while only background index reads run.
+   * only background index reads want them), and otherwise META_READS_IDLE.
    */
   private yieldingToChunks(src: RangeSource): RangeSource {
     return {
       read: async (offset, length, signal) => {
-        while (this.metaReads >= this.metaReadLimit()) {
+        const closed = this.closing.signal;
+        while (!closed.aborted && this.metaReads >= this.metaReadLimit()) {
           await new Promise<void>((go) => this.metaWaiting.push(go));
         }
+        closed.throwIfAborted();
         this.metaReads++;
         try {
-          return await src.read(offset, length, signal);
+          return await src.read(offset, length, signal ?? closed);
         } finally {
           this.metaReads--;
           this.metaWaiting.shift()?.();
@@ -328,9 +344,10 @@ export class ImarisDataProvider implements DataProvider {
   }
 
   private metaReadLimit(): number {
-    const background = this.indexReads > 0 && this.urgentIndexWaits === 0;
+    const background =
+      this.indexReads + this.searches > 0 && this.urgentIndexWaits === 0;
     if (this.fetcher?.busy) return background ? 0 : META_READS_WHILE_FETCHING;
-    return background ? META_READS_IN_BACKGROUND : Infinity;
+    return META_READS_IDLE;
   }
 
   /** The limit may have risen: waiting metadata reads check it again. */
@@ -348,23 +365,31 @@ export class ImarisDataProvider implements DataProvider {
   }
 
   /**
-   * While chunk reads are idle, read the other levels' indexes coarse to
-   * fine, one index at a time, so a later zoom finds them ready. Stops when
-   * chunk reads start again and resumes at the next idle moment.
+   * While chunk reads are idle, read the inner nodes of the other levels'
+   * chunk trees coarse to fine, one node at a time, so a later zoom's
+   * lookups read only leaves (one round trip). Stops when chunk reads start
+   * again or a brick waits on an index, and resumes at the next idle moment.
    */
   private async prefetchIndexes(): Promise<void> {
     const file = this.file;
     if (this.prefetching || !file) return;
     this.prefetching = true;
+    const stop = () =>
+      this.file !== file || !!this.fetcher?.busy || this.urgentIndexWaits > 0;
+    this.searches++;
     try {
       const levels = [...new Set(this.pyramid.map((l) => l.source))].reverse();
       for (const level of levels) {
         for (const channel of this.activeChannels) {
-          if (this.file !== file || this.fetcher?.busy) return;
-          await this.openDataset(level, channel, true).catch(() => null);
+          if (stop()) return;
+          const idx = await this.openDataset(level, channel, true).catch(
+            () => null,
+          );
+          await idx?.tree?.readInner(stop).catch(() => undefined);
         }
       }
     } finally {
+      this.searches--;
       this.prefetching = false;
     }
   }
@@ -485,12 +510,15 @@ export class ImarisDataProvider implements DataProvider {
     // With the file open anyway, the coarsest level's chunk index now: the
     // base layer needs it first, and an unreadable index fails here rather
     // than on every brick. Workers and the chunk fetcher wait for the first
-    // brick (start()), and other levels' indexes for their first brick, so
-    // opening stays cheap.
+    // brick (start()), and other levels' chunks are looked up as bricks need
+    // them, so opening stays cheap.
     if (!this.describedByIndex) {
       const coarse = this.pyramid[this.pyramid.length - 1]!.source;
+      const dims = info.levels.find((l) => l.index === coarse)!.dims;
       await Promise.all(
-        this.activeChannels.map((c) => this.openDataset(coarse, c)),
+        this.activeChannels.map(async (c) =>
+          this.ensureChunks(await this.openDataset(coarse, c), [0, 0, 0], dims),
+        ),
       );
     }
     return this.metadata;
@@ -536,6 +564,7 @@ export class ImarisDataProvider implements DataProvider {
       ),
     );
     this.fetcher = new ChunkFetcher(this.raw, {
+      signal: this.closing.signal,
       budgetBytes: remote ? REMOTE_CHUNK_BUDGET : LOCAL_CHUNK_BUDGET,
       persistKey:
         remote && this.options.persistentCache !== false
@@ -672,13 +701,17 @@ export class ImarisDataProvider implements DataProvider {
             `${this.chunkIndexUrl} was built for another version of the volume: rebuild it`,
           );
         }
-        // The saved table, if it matches the dataset; else its B-tree.
+        // The saved table, if it matches the dataset; else the file's chunk
+        // tree, read region by region as bricks need it (other chunk
+        // indexes, rare in .ims files, are read whole).
+        const savedTable = await saved
+          ?.table(level, channel, this.timepoint, ds)
+          .catch(() => null);
+        const tree = savedTable ? null : ds.chunkTree();
         const table =
-          (await saved
-            ?.table(level, channel, this.timepoint, ds)
-            .catch(() => null)) ?? (await readChunkTable(ds));
+          savedTable ?? (tree ? emptyChunkTable(ds) : await readChunkTable(ds));
         this.indexReady.add(key);
-        return { dataset: ds, ...table };
+        return { dataset: ds, ...table, tree, leaves: new Set<number>() };
       })().finally(() => {
         if (--this.indexReads === 0) {
           this.meta?.setMaxPages(META_PAGES_AFTER_INDEX);
@@ -692,6 +725,59 @@ export class ImarisDataProvider implements DataProvider {
     if (this.urgentIndexWaits++ === 0) this.wakeMetaReads();
     return p.finally(() => {
       this.urgentIndexWaits--;
+    });
+  }
+
+  /**
+   * Look up the chunks of the region [lo, hi) (source voxels, x y z) in a
+   * table filled region by region: the leaves of the file's chunk tree that
+   * hold them. A brick load waits on it (`urgent`), so its reads go first.
+   */
+  private async ensureChunks(
+    idx: DatasetIndex,
+    lo: readonly number[],
+    hi: readonly number[],
+    urgent = true,
+  ): Promise<void> {
+    const tree = idx.tree;
+    if (!tree) return;
+    const c0 = [0, 1, 2].map((a) =>
+      Math.max(0, Math.floor(lo[a]! / idx.chunkShape[a]!)),
+    );
+    const c1 = [0, 1, 2].map((a) =>
+      Math.min(idx.grid[a]! - 1, Math.floor((hi[a]! - 1) / idx.chunkShape[a]!)),
+    );
+    const eachChunk = (fn: (i: number) => void) => {
+      for (let cz = c0[2]!; cz <= c1[2]!; cz++)
+        for (let cy = c0[1]!; cy <= c1[1]!; cy++)
+          for (let cx = c0[0]!; cx <= c1[0]!; cx++)
+            fn(chunkIndex(idx, cx, cy, cz));
+    };
+    let unread = false;
+    eachChunk((i) => {
+      if (idx.address[i] === UNREAD) unread = true;
+    });
+    if (!unread) return;
+    this.searches++;
+    if (urgent && this.urgentIndexWaits++ === 0) this.wakeMetaReads();
+    try {
+      // The tree is in dataset order (z y x).
+      await tree.search(
+        [c0[2]!, c0[1]!, c0[0]!],
+        [c1[2]!, c1[1]!, c1[0]!],
+        (leaf, chunks) => {
+          for (const ref of chunks) setChunk(idx, ref);
+          idx.leaves.add(leaf);
+        },
+        (leaf) => idx.leaves.has(leaf),
+      );
+    } finally {
+      this.searches--;
+      if (urgent) this.urgentIndexWaits--;
+    }
+    // Chunks of the region in no leaf were never written: zeros.
+    eachChunk((i) => {
+      if (idx.address[i] === UNREAD) idx.address[i] = -1;
     });
   }
 
@@ -730,6 +816,12 @@ export class ImarisDataProvider implements DataProvider {
       let sx = axisSampling(bx, level.dims[0], src.dims[0], level.ratio[0]);
       let sy = axisSampling(by, level.dims[1], src.dims[1], level.ratio[1]);
       let sz = axisSampling(bz, level.dims[2], src.dims[2], level.ratio[2]);
+      await this.ensureChunks(
+        idx,
+        [sx.lo, sy.lo, sz.lo],
+        [sx.hi, sy.hi, sz.hi],
+      );
+      if (signal?.aborted) return null;
       // Ghost faces that would pull in uncached, border-only chunks are
       // edge-clamped for now (missing edge / corner chunks clamp-filled);
       // the brick is reported stale once they arrive for their own bricks.
@@ -839,7 +931,7 @@ export class ImarisDataProvider implements DataProvider {
       this.watchClamped({ lod, bx, by, bz, channelIndex }, idx, plan);
       return { data, ...brickStats };
     } catch (e) {
-      if (signal?.aborted) return null;
+      if (signal?.aborted || this.closing.signal.aborted) return null;
       if (e instanceof Error && e.message === "cancelled") return null;
       console.warn(
         `[Kiln] IMS brick lod${lod}:${bx}-${by}-${bz} ch${channelIndex} failed:`,
@@ -1049,6 +1141,8 @@ export class ImarisDataProvider implements DataProvider {
   }
 
   dispose(): void {
+    this.closing.abort();
+    this.wakeMetaReads();
     for (const w of this.workers) w.terminate();
     this.workers = [];
     this.ownerMirror = [];

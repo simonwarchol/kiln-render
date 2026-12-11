@@ -2,6 +2,7 @@
 
 import { float16BitsToFloat32 } from "../../utils/float16.js";
 import { btree1Leaves, btree2Records } from "./btree.js";
+import { ChunkTree } from "./chunk-tree.js";
 import { Hdf5Context } from "./context.js";
 import { Cursor, decodeCString, decodeUtf8, product } from "./cursor.js";
 import type { Hdf5Filter } from "./filters.js";
@@ -289,6 +290,7 @@ export class Hdf5Dataset extends Hdf5Object {
   private readonly maxShape: number[];
   private readonly datatype: Datatype;
   private readonly layout: Layout;
+  private tree: ChunkTree | null | undefined;
 
   /** @internal */
   constructor(file: Hdf5File, path: string, messages: RawMessage[]) {
@@ -332,6 +334,31 @@ export class Hdf5Dataset extends Hdf5Object {
     }
     const a = layout.index.address;
     return a === null ? null : this.ctx.base + a;
+  }
+
+  /**
+   * The chunk index as a tree searched by region, when it is a v1 B-tree
+   * (what Imaris writes): a region's chunks without reading the whole index.
+   * Null for other chunk indexes; read those with `chunks()`.
+   */
+  chunkTree(): ChunkTree | null {
+    if (this.tree === undefined) {
+      const layout = this.layout;
+      this.tree =
+        layout.kind === "chunked" &&
+        this.chunkShape &&
+        layout.index.type === "btree1" &&
+        layout.index.address !== null
+          ? new ChunkTree(
+              this.ctx,
+              layout.index.address,
+              layout.dims.length,
+              this.chunkShape,
+              this.ctx.k.chunk,
+            )
+          : null;
+    }
+    return this.tree;
   }
 
   /**

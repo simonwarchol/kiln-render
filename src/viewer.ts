@@ -452,7 +452,10 @@ export class KilnViewer {
 
   /**
    * Create a fully initialised KilnViewer for a data provider (from a URL:
-   * `openDataset(url)`).
+   * `openDataset(url)`). The viewer owns the provider. A later `create` on
+   * the same canvas supersedes this one: it then disposes the provider and
+   * rejects with an AbortError rather than allocate a second atlas (GBs of
+   * GPU memory) beside the newer one's.
    */
   static async create(
     canvas: HTMLCanvasElement,
@@ -461,6 +464,20 @@ export class KilnViewer {
   ): Promise<KilnViewer> {
     const call = ++creates;
     latestCreate.set(canvas, call);
+    const superseded = (gpu: GPUDevice, resources?: VolumeResources) => {
+      if (latestCreate.get(canvas) === call) return null;
+      resources?.destroy();
+      try {
+        gpu.destroy();
+      } catch {
+        /* already lost */
+      }
+      dataProvider.dispose();
+      return new DOMException(
+        "Superseded by a newer KilnViewer.create on this canvas",
+        "AbortError",
+      );
+    };
     // WebGPU init
     const adapter = await navigator.gpu?.requestAdapter({
       powerPreference: "high-performance",
@@ -486,6 +503,10 @@ export class KilnViewer {
         }
       ).setTargetFormat(textureFormat);
     }
+    // Opening can take seconds on a slow link; newer creates may have
+    // started meanwhile, and all would allocate their atlases at once.
+    const before = superseded(device);
+    if (before) throw before;
 
     // Build DatasetConfig
     const config = new DatasetConfig(
@@ -520,6 +541,8 @@ export class KilnViewer {
     );
     device = created.device;
     const resources = created.resources;
+    const after = superseded(device, resources);
+    if (after) throw after;
     gridSize = created.gridSize;
     atlasSize = gridSize * PHYSICAL_BRICK_SIZE;
     const atlasVramMB = Math.round(

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   blobRangeSource,
+  boxMeetsRange,
   cachedRangeSource,
   decodeChunk,
   type Hdf5ChunkRef,
@@ -422,5 +423,94 @@ describe.skipIf(!process.env.HDF5_NETWORK_TEST)("remote Imaris file", () => {
     expect(chunk.length).toBe(16 * 128 * 128 * 4);
     const ch = (await f.get("/DataSetInfo/Channel 0")) as Hdf5Group;
     expect((await ch.attrs()).Name).toBe("hoechst");
+  });
+});
+
+describe("chunk tree region search", () => {
+  it("boxMeetsRange agrees with enumerating the box", () => {
+    let seed = 7;
+    const rand = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed % n;
+    };
+    const lex = (p: number[], q: number[]) => cmpOffset(p, q);
+    for (let t = 0; t < 3000; t++) {
+      const lo = [rand(5), rand(5), rand(5)];
+      const hi = lo.map((v) => v + rand(3));
+      let a = [rand(8), rand(8), rand(8)];
+      let b = [rand(8), rand(8), rand(8)];
+      if (lex(a, b) > 0) [a, b] = [b, a];
+      let want = false;
+      for (let z = lo[0]!; z <= hi[0]!; z++)
+        for (let y = lo[1]!; y <= hi[1]!; y++)
+          for (let x = lo[2]!; x <= hi[2]!; x++)
+            if (lex([z, y, x], a) >= 0 && lex([z, y, x], b) <= 0) want = true;
+      expect(boxMeetsRange(lo, hi, a, b), `${lo} ${hi} ${a} ${b}`).toBe(want);
+    }
+  });
+
+  it("finds a region's chunks reading only some of a deep tree", async () => {
+    const buf = new Uint8Array(readFileSync(join(FIXTURES, "deep_btree.h5")));
+    const reads: number[] = [];
+    const src: RangeSource = {
+      async read(offset, length) {
+        reads.push(offset);
+        return buf.subarray(offset, Math.min(buf.length, offset + length));
+      },
+    };
+    // No page cache: every node read reaches `src`.
+    const f = await Hdf5File.open(src, {
+      meta: { read: (o, n) => src.read(o, n), setMaxPages() {} },
+    });
+    for (const name of ["/deep", "/sparse"]) {
+      const d = (await f.get(name)) as Hdf5Dataset;
+      const cs = d.chunkShape!;
+      const grid = d.shape.map((n, i) => Math.ceil(n / cs[i]!));
+      const key = (o: readonly number[]) =>
+        o.map((v, i) => v / cs[i]!).join(",");
+      const all = new Map((await d.chunks()).map((r) => [key(r.offset), r]));
+      expect(all.size).toBe(name === "/deep" ? 250 : 6);
+      const tree = d.chunkTree()!;
+      expect(tree).not.toBeNull();
+      const boxes: Array<[number[], number[]]> = [
+        [[0, 0, 0], grid.map((g) => g - 1)],
+      ];
+      for (let z = 0; z < grid[0]!; z++)
+        for (let y = 0; y < grid[1]!; y++)
+          for (let x = 0; x < grid[2]!; x += 3)
+            boxes.push([
+              [z, y, x],
+              [z, Math.min(grid[1]! - 1, y + 1), Math.min(grid[2]! - 1, x + 2)],
+            ]);
+      // Leaves read per box; the first box is the whole grid (every leaf).
+      const leaves: number[] = [];
+      for (const [lo, hi] of boxes) {
+        const got = new Map<string, Hdf5ChunkRef>();
+        leaves.push(0);
+        await tree.search(lo, hi, (_leaf, refs) => {
+          leaves[leaves.length - 1]!++;
+          for (const r of refs) got.set(key(r.offset), r);
+        });
+        for (let z = lo[0]!; z <= hi[0]!; z++)
+          for (let y = lo[1]!; y <= hi[1]!; y++)
+            for (let x = lo[2]!; x <= hi[2]!; x++) {
+              const k = `${z},${y},${x}`;
+              expect(got.get(k), `${name} ${k}`).toEqual(all.get(k));
+            }
+      }
+      if (name === "/deep") {
+        // A one-chunk region reads its leaf (two when the chunk starts the
+        // next leaf: key ranges are taken as inclusive), not the tree; the
+        // inner nodes are kept.
+        reads.length = 0;
+        let visited = 0;
+        await tree.search([4, 2, 5], [4, 2, 5], () => visited++);
+        expect(visited).toBeGreaterThanOrEqual(1);
+        expect(visited).toBeLessThanOrEqual(2);
+        expect(reads.length).toBe(visited);
+        const [all, ...small] = leaves;
+        expect(Math.max(...small)).toBeLessThan(all! / 4);
+      }
+    }
   });
 });

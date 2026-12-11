@@ -46,6 +46,8 @@ export interface ChunkFetcherOptions {
   onCached?: (address: number) => void;
   /** Called when the last network read ends with nothing left to read. */
   onIdle?: () => void;
+  /** Aborts network reads under way (the owner is going away). */
+  signal?: AbortSignal;
 }
 
 interface Entry {
@@ -92,6 +94,7 @@ export class ChunkFetcher {
   private readonly onFetched?: (bytes: number, requests: number) => void;
   private readonly onCached?: (address: number) => void;
   private readonly onIdle?: () => void;
+  private readonly signal?: AbortSignal;
 
   /** `source` should retry transient failures (the provider's does). */
   constructor(
@@ -108,6 +111,7 @@ export class ChunkFetcher {
     this.onFetched = opts.onFetched;
     this.onCached = opts.onCached;
     this.onIdle = opts.onIdle;
+    this.signal = opts.signal;
     this.store =
       opts.persistKey && OpfsChunkStore.supported()
         ? new OpfsChunkStore(opts.persistKey)
@@ -291,7 +295,7 @@ export class ChunkFetcher {
   private async read({ start, end, members }: Group): Promise<void> {
     const store = this.store;
     try {
-      const bytes = await this.source.read(start, end - start);
+      const bytes = await this.source.read(start, end - start, this.signal);
       this.onFetched?.(end - start, 1);
       for (const m of members) {
         const off = m.req.address - start;

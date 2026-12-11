@@ -182,6 +182,25 @@ try:
 except ImportError as e:
     print("no hdf5plugin", e)
 
+# deep_btree.h5: chunk B-trees with K=2 (nodes of <= 4 children), so a few
+# hundred chunks make a tree several levels deep for region searches
+# (ChunkTree). h5py doesn't wrap H5Pset_istore_k: call its bundled libhdf5.
+import ctypes, glob
+_lib = glob.glob(os.path.join(os.path.dirname(h5py.__file__), ".dylibs", "libhdf5.*"))
+_lib += glob.glob(os.path.join(os.path.dirname(h5py.__file__), "..", "h5py.libs", "libhdf5-*"))
+if _lib:
+    fcpl = h5py.h5p.create(h5py.h5p.FILE_CREATE)
+    assert ctypes.CDLL(_lib[0]).H5Pset_istore_k(ctypes.c_int64(fcpl.id), ctypes.c_uint(2)) >= 0
+    with h5py.File(h5py.h5f.create(f"{out}/deep_btree.h5".encode(), h5py.h5f.ACC_TRUNC, fcpl=fcpl)) as f:
+        d = f.create_dataset("deep", shape=(9, 20, 30), chunks=(2, 4, 3), dtype="u2", compression="gzip")
+        d[...] = (np.arange(9 * 20 * 30) % 65521).astype("u2").reshape(9, 20, 30)
+        # Only some chunks written: the rest are never allocated.
+        s = f.create_dataset("sparse", shape=(9, 20, 30), chunks=(2, 4, 3), dtype="u2")
+        for z, y, x in [(0, 0, 0), (2, 8, 9), (4, 12, 15), (4, 12, 18), (8, 16, 27), (6, 0, 27)]:
+            s[z:z + 2, y:y + 4, x:x + 3] = 7
+else:
+    print("no libhdf5 found for deep_btree.h5")
+
 expected["attrs"] = {
     "/": {"IntScalar": -42, "U16Array": [1, 2, 65535], "F64Scalar": 3.25, "F32Array": [0.5, -1.5],
           "FixedStr": "hello", "Big64": str(2**60 + 3), "VlenStr": "variable length", "BigEndianI32": [7, -9]},
