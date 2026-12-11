@@ -36,6 +36,7 @@ import {
   type CachedRangeSource,
   type ChunkTree,
   cachedRangeSource,
+  decodeChunk,
   Hdf5Dataset,
   Hdf5File,
   Hdf5Group,
@@ -123,6 +124,36 @@ export interface ImsChannelHistogram {
   min: number;
   /** HistogramMax (raw units) */
   max: number;
+}
+
+/** A channel's voxels at a coarse level (see `channelSample`). */
+export interface ImsChannelSample {
+  /** Raw file values, x fastest, then y, then z */
+  data:
+    | Uint8Array<ArrayBuffer>
+    | Uint16Array<ArrayBuffer>
+    | Int16Array<ArrayBuffer>
+    | Float32Array<ArrayBuffer>;
+  /** [x, y, z] voxels */
+  dims: [number, number, number];
+  /** Its first voxel in the level, [x, y, z] (non-zero for a central box) */
+  origin: [number, number, number];
+  /** Resolution level read (0 is full resolution) */
+  level: number;
+  /** File voxel type, e.g. "uint16" */
+  dtype: string;
+}
+
+/** A typed array of the file's voxel type (see imsVolumeProblems). */
+function sampleArray(
+  cls: string,
+  size: number,
+): (n: number) => ImsChannelSample["data"] {
+  if (cls === "float" && size === 4) return (n) => new Float32Array(n);
+  if (cls === "int" && size === 2) return (n) => new Int16Array(n);
+  if (cls === "uint" && size === 2) return (n) => new Uint16Array(n);
+  if (cls === "uint" && size === 1) return (n) => new Uint8Array(n);
+  throw new Error(`IMS voxel type ${cls}${size * 8} is not supported`);
 }
 
 export interface ImarisProviderOptions {
@@ -1123,6 +1154,92 @@ export class ImarisDataProvider implements DataProvider {
       );
     }
     return { counts, min, max };
+  }
+
+  /**
+   * A channel's voxels at the coarsest level that has `minVoxels` of them
+   * (the finest level when none has), for statistics such as a histogram:
+   * a few chunks, read and decoded here, not by the workers. A level over
+   * `maxVoxels` is read at its centre. `channel` is a file channel index
+   * (see `allChannels`); call after `initialize`.
+   */
+  async channelSample(
+    channel: number,
+    { minVoxels = 1 << 17, maxVoxels = 1 << 22 } = {},
+  ): Promise<ImsChannelSample> {
+    const raw = this.raw;
+    if (!raw || this.sourceLevels.length === 0) {
+      throw new Error("ImarisDataProvider: not initialized");
+    }
+    const count = (d: readonly number[]) => d[0]! * d[1]! * d[2]!;
+    const level =
+      [...this.sourceLevels]
+        .reverse()
+        .find((l) => count(l.dims) >= minVoxels) ?? this.sourceLevels[0]!;
+    const dims = level.dims;
+    // The central box of at most maxVoxels, in the level's proportions.
+    let f = Math.min(1, Math.cbrt(maxVoxels / count(dims)));
+    let box = dims.map((d) => Math.max(1, Math.min(d, Math.ceil(d * f))));
+    while (count(box) > maxVoxels && f > 1e-3) {
+      f *= 0.9;
+      box = dims.map((d) => Math.max(1, Math.min(d, Math.ceil(d * f))));
+    }
+    const lo = dims.map((d, a) => Math.floor((d - box[a]!) / 2));
+    const hi = lo.map((v, a) => v + box[a]!);
+
+    const idx = await this.openDataset(level.index, channel);
+    await this.ensureChunks(idx, lo, hi);
+    const { dtype, filters } = idx.dataset;
+    const make = sampleArray(dtype.class, dtype.size);
+    const data = make(count(box));
+    const cs = idx.chunkShape;
+    const chunks: number[][] = [];
+    const c0 = [0, 1, 2].map((a) => Math.floor(lo[a]! / cs[a]!));
+    const c1 = [0, 1, 2].map((a) => Math.floor((hi[a]! - 1) / cs[a]!));
+    for (let cz = c0[2]!; cz <= c1[2]!; cz++)
+      for (let cy = c0[1]!; cy <= c1[1]!; cy++)
+        for (let cx = c0[0]!; cx <= c1[0]!; cx++) chunks.push([cx, cy, cz]);
+    let next = 0;
+    const readOne = async (): Promise<void> => {
+      while (next < chunks.length) {
+        const c = chunks[next++]!;
+        const i = chunkIndex(idx, c[0]!, c[1]!, c[2]!);
+        const address = idx.address[i]!;
+        if (address < 0) continue; // never written: zeros, as `data` is
+        const stored = await raw.read(
+          address,
+          idx.size[i]!,
+          this.closing.signal,
+        );
+        const bytes = await decodeChunk(
+          stored,
+          filters,
+          idx.filterMask.get(i) ?? 0,
+          dtype.size,
+        );
+        const chunk = make(cs[0] * cs[1] * cs[2]);
+        new Uint8Array(chunk.buffer).set(bytes.subarray(0, chunk.byteLength));
+        // The part of the chunk inside the box, row by row (x fastest).
+        const o = c.map((v, a) => v * cs[a]!);
+        const s = [0, 1, 2].map((a) => Math.max(lo[a]!, o[a]!));
+        const e = [0, 1, 2].map((a) => Math.min(hi[a]!, o[a]! + cs[a]!));
+        for (let z = s[2]!; z < e[2]!; z++)
+          for (let y = s[1]!; y < e[1]!; y++) {
+            const from = ((z - o[2]!) * cs[1] + (y - o[1]!)) * cs[0] - o[0]!;
+            const to =
+              ((z - lo[2]!) * box[1]! + (y - lo[1]!)) * box[0]! - lo[0]!;
+            data.set(chunk.subarray(from + s[0]!, from + e[0]!), to + s[0]!);
+          }
+      }
+    };
+    await Promise.all(Array.from({ length: 4 }, readOne));
+    return {
+      data,
+      dims: box as [number, number, number],
+      origin: lo as [number, number, number],
+      level: this.sourceLevels.indexOf(level),
+      dtype: `${dtype.class}${dtype.size * 8}`,
+    };
   }
 
   async isBrickEmpty(

@@ -201,6 +201,41 @@ if _lib:
 else:
     print("no libhdf5 found for deep_btree.h5")
 
+# pyramid.ims: a small Imaris file (3 levels, 2 uint16 channels, datasets
+# padded to whole chunks as Imaris writes them) for channelSample. Voxel
+# values: 1 + x + 40y + 1500z + 10000c + 3000*level. Channel 1's first
+# level-0 chunk is never written (reads as zeros).
+def ims_pyramid(path):
+    dims = [(40, 36, 24), (20, 18, 12), (10, 9, 6)]  # x y z
+    cz, cy, cx = 8, 16, 16
+    with h5py.File(path, "w", libver=("v108", "v108")) as f:
+        for c in range(2):
+            info = f.create_group(f"DataSetInfo/Channel {c}")
+            info.attrs["Name"] = chars(f"ch{c}")
+            info.attrs["Color"] = chars("1.000 1.000 1.000")
+            info.attrs["ColorRange"] = chars("0.000 60000.000")
+        for l, (x, y, z) in enumerate(dims):
+            for c in range(2):
+                g = f.create_group(f"DataSet/ResolutionLevel {l}/TimePoint 0/Channel {c}")
+                g.attrs["ImageSizeX"] = chars(str(x))
+                g.attrs["ImageSizeY"] = chars(str(y))
+                g.attrs["ImageSizeZ"] = chars(str(z))
+                g.attrs["HistogramMin"] = chars("0.000")
+                g.attrs["HistogramMax"] = chars("65535.000")
+                pad = [-(-n // k) * k for n, k in ((z, cz), (y, cy), (x, cx))]
+                zz, yy, xx = np.meshgrid(np.arange(z), np.arange(y), np.arange(x), indexing="ij")
+                v = np.zeros(pad, dtype="u2")
+                v[:z, :y, :x] = 1 + xx + 40 * yy + 1500 * zz + 10000 * c + 3000 * l
+                d = g.create_dataset("Data", shape=pad, dtype="u2", chunks=(cz, cy, cx), compression="gzip")
+                for k in range(0, pad[0], cz):
+                    for j in range(0, pad[1], cy):
+                        for i in range(0, pad[2], cx):
+                            if (l, c, k, j, i) == (0, 1, 0, 0, 0):
+                                continue
+                            d[k:k + cz, j:j + cy, i:i + cx] = v[k:k + cz, j:j + cy, i:i + cx]
+
+ims_pyramid(f"{out}/pyramid.ims")
+
 expected["attrs"] = {
     "/": {"IntScalar": -42, "U16Array": [1, 2, 65535], "F64Scalar": 3.25, "F32Array": [0.5, -1.5],
           "FixedStr": "hello", "Big64": str(2**60 + 3), "VlenStr": "variable length", "BigEndianI32": [7, -9]},

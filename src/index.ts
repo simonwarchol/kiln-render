@@ -29,6 +29,7 @@ export type {
   ImarisProviderOptions,
   ImsChannelHistogram,
   ImsChannelInfo,
+  ImsChannelSample,
 } from "./data/imaris-provider.js";
 export { ImarisDataProvider } from "./data/imaris-provider.js";
 export {
